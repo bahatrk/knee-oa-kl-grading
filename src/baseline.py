@@ -1,16 +1,16 @@
-"""Aşama 3: Klasik karşılaştırma modeli — HOG öznitelikleri + doğrusal SVM.
+"""Stage 3: classical comparison model — HOG features + linear SVM.
 
-Protokol
-- Öznitelik: skimage HOG (9 yön, L2-Hys blok normalizasyonu), gri seviye 224x224 görüntü.
-- Sınıflandırıcı: StandardScaler + LinearSVC.
-- Seçim: HOG hücre boyutu x C x sınıf ağırlığı (yok / dengeli) ızgarası yalnızca
-  DOĞRULAMA kümesinde macro F1 ile seçilir. Sınıf ağırlığı karşılaştırması, dengesizlik
-  oranı >= 3 olduğu için belgede istenen "dengeli vs dengesiz" kıyasını da sağlar.
-- Test kümesine burada DOKUNULMAZ; test metrikleri final değerlendirme aşamasında
-  `python -m src.baseline --final-test` ile tek sefer hesaplanır.
-- ROC AUC için SVM karar skorlarına softmax uygulanır (AUC sıralamaya dayalıdır).
+Protocol
+- Features: skimage HOG (9 orientations, L2-Hys block normalization), greyscale 224x224 image.
+- Classifier: StandardScaler + LinearSVC.
+- Selection: a grid of HOG cell size x C x class weight (none / balanced) chosen only on
+  the VALIDATION set by macro F1. The class-weight comparison also gives the "balanced vs unbalanced"
+  comparison the brief asks for, because the imbalance ratio is >= 3.
+- The test set is NOT touched here; test metrics are computed once in the final evaluation stage
+  with `python -m src.baseline --final-test`.
+- For ROC AUC, softmax is applied to the SVM decision scores (AUC depends only on the ranking).
 
-Kullanım:  python -m src.baseline
+Usage:  python -m src.baseline
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ log = get_logger("baseline", C.LOG_DIR)
 OUT = C.OUTPUT_DIR / "models" / "baseline_hog_svm"
 MODEL_NAME = "HOG+LinearSVM"
 
-PPC_GRID = [16, 24, 32]                      # HOG hücre boyutu (piksel)
+PPC_GRID = [16, 24, 32]                      # HOG cell size (pixels)
 C_GRID = [1e-4, 1e-3, 1e-2, 1e-1]
 CW_GRID = [None, "balanced"]
 
@@ -67,7 +67,7 @@ def split_df(s: str) -> pd.DataFrame:
 
 
 def measure_latency(model, root: Path, rels, ppc: int, n: int = 110, warmup: int = 10) -> dict:
-    """Batch=1, uçtan uca (görüntü okuma + HOG + SVM). İlk 10 çalıştırma ölçüme katılmaz."""
+    """Batch=1, end to end (image read + HOG + SVM). The first 10 runs are not timed."""
     times = []
     for i in range(n):
         rel = rels[i % len(rels)]
@@ -85,7 +85,7 @@ def search(root: Path) -> dict:
     for ppc in PPC_GRID:
         with Timer() as t:
             Xtr, Xva = extract(root, tr.relpath, ppc), extract(root, va.relpath, ppc)
-        log.info("HOG ppc=%d -> %d öznitelik (%.0f sn)", ppc, Xtr.shape[1], t.elapsed)
+        log.info("HOG ppc=%d -> %d features (%.0f s)", ppc, Xtr.shape[1], t.elapsed)
         for c, cw in itertools.product(C_GRID, CW_GRID):
             model = make_pipeline(StandardScaler(), LinearSVC(C=c, class_weight=cw, max_iter=5000,
                                                               random_state=C.SEED))
@@ -127,7 +127,7 @@ def train_best(root: Path, best: dict) -> None:
     lat = measure_latency(model, root, list(va.relpath), best["ppc"])
     import platform
     svm = model[-1]
-    row = {"model_name": MODEL_NAME, "model_family": "Klasik (HOG+SVM)", "seed": C.SEED,
+    row = {"model_name": MODEL_NAME, "model_family": "Classical (HOG+SVM)", "seed": C.SEED,
            "input_size": "224x224x1", "param_count": int(svm.coef_.size + svm.intercept_.size),
            "epochs": None, "batch_size": None, "optimizer": "liblinear", "learning_rate": None,
            "loss": "squared hinge", "train_time_s": round(t.elapsed, 1),
@@ -135,15 +135,15 @@ def train_best(root: Path, best: dict) -> None:
            "latency_device": f"CPU ({platform.processor() or platform.machine()})",
            "hyperparams": {"hog_ppc": best["ppc"], "hog_orient": 9, "hog_cpb": 2, "C": best["C"],
                            "class_weight": str(best["class_weight"])},
-           "notes": "Seçim val macro F1 ile; test final aşamada"}
+           "notes": "selected by val macro F1; test in the final stage"}
     upsert_result(row, m)
     save_json({"best": {k: v for k, v in best.items() if k != "metrics"}, "val_metrics": m, **lat},
               OUT / "summary.json")
-    log.info("En iyi baseline: %s | val macroF1=%.4f", row["hyperparams"], m["macro_f1"])
+    log.info("Best baseline: %s | val macroF1=%.4f", row["hyperparams"], m["macro_f1"])
 
 
 def final_test(root: Path) -> None:
-    """Final değerlendirme: test kümesinde TEK sefer."""
+    """Final evaluation: ONE pass over the test set."""
     obj = joblib.load(OUT / "model.joblib")
     te = split_df("test")
     scores = obj["model"].decision_function(extract(root, te.relpath, obj["ppc"]))
@@ -158,7 +158,7 @@ def final_test(root: Path) -> None:
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--final-test", action="store_true", help="Yalnızca final değerlendirmede kullanın")
+    ap.add_argument("--final-test", action="store_true", help="Use only in the final evaluation")
     args = ap.parse_args(argv)
     C.ensure_dirs()
     set_seed(C.SEED)

@@ -1,5 +1,6 @@
-# Rapor üreticisi
+# Report generator
 
-`prep.py`: sonuç CSV'lerinden (`results.csv`, `outputs/final/*.csv`) tablo verisini (`data.json`) üretir.
-`build.js`: `data.json` ve şekil PNG'lerinden İngilizce makale biçimindeki Word raporunu üretir (`npm i docx`; PDF için LibreOffice).
-Rapordaki sayılar elle yazılmaz; CSV'lerden gelir. `.docx/.pdf` çıktıları depoya girmez.
+`prep.py`: builds the table data (`data.json`) from the result CSVs (`results.csv`, `outputs/final/*.csv`).
+`build.js`: builds the English article-style Word report from `data.json` and the figure PNGs (`npm i docx`; LibreOffice for the PDF).
+`curves_app.py`: draws the appendix training curves of all networks from `outputs/runs/*/seed42/history.csv`.
+Numbers in the report are never typed by hand; they come from the CSVs. The `.docx/.pdf` outputs are not committed.

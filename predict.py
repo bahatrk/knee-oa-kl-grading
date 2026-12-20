@@ -1,8 +1,8 @@
-"""Tek bir diz röntgeni için KL derecesi tahmini (CPU).
+"""KL grade prediction for a single knee radiograph (CPU).
 
-Kullanım:  python predict.py goruntu.png [--temperature]
-Çıktı: tahmin edilen derece, sınıf olasılıkları ve beklenen derece.
-Not: Araştırma amaçlıdır; klinik karar aracı değildir.
+Usage:  python predict.py image.png [--temperature]
+Output: predicted grade, class probabilities and expected grade.
+Note: for research only; not a clinical decision tool.
 """
 import argparse
 import json
@@ -22,7 +22,7 @@ def load(deploy: Path = DEPLOY):
     meta = json.loads((deploy / "meta.json").read_text(encoding="utf-8"))
     model = build_model(meta["model_key"], pretrained=False, drop=meta.get("drop", 0.3), **meta.get("model_kwargs", {}))
     f = deploy / "model.pt"
-    if not f.exists():  # depoda 100 MB sınırı nedeniyle float16 kopya taşınır; float32'ye çevrilir
+    if not f.exists():  # the repository holds a float16 copy because of the 100 MB limit; it is converted to float32
         f = deploy / meta.get("fp16_file", "model_fp16.pt")
     sd = torch.load(f, map_location="cpu")
     model.load_state_dict({k: (v.float() if v.is_floating_point() else v) for k, v in sd.items()})
@@ -41,7 +41,7 @@ def preprocess(path, meta):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("image"); ap.add_argument("--temperature", action="store_true", help="doğrulamada öğrenilen sıcaklıkla kalibre et")
+    ap.add_argument("image"); ap.add_argument("--temperature", action="store_true", help="calibrate with the temperature learned on validation")
     a = ap.parse_args()
     torch.set_num_threads(max(1, torch.get_num_threads()))
     model, meta = load()
@@ -52,9 +52,9 @@ def main():
     if a.temperature and T:
         z = np.log(np.clip(p, 1e-12, 1)) / T; z -= z.max(); p = np.exp(z) / np.exp(z).sum()
     names = meta["class_names"]
-    print(f"Tahmin: {names[int(p.argmax())]}  (güven {p.max():.2f})")
-    print("Olasılıklar:", ", ".join(f"{n}={v:.3f}" for n, v in zip(names, p)))
-    print(f"Beklenen derece: {float((p * np.arange(len(p))).sum()):.2f}")
+    print(f"Prediction: {names[int(p.argmax())]}  (confidence {p.max():.2f})")
+    print("Probabilities:", ", ".join(f"{n}={v:.3f}" for n, v in zip(names, p)))
+    print(f"Expected grade: {float((p * np.arange(len(p))).sum()):.2f}")
 
 
 if __name__ == "__main__":

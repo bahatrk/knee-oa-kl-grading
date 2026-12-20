@@ -1,11 +1,11 @@
-"""Proje belgesinin zorunlu kıldığı tüm sınıflandırma metrikleri.
+"""All classification metrics required by the project brief.
 
-Her model için aynı fonksiyon kullanılır, böylece karşılaştırma adil olur.
-- Genel: accuracy, balanced accuracy, macro/weighted precision-recall-F1, Cohen kappa, MCC
-- Sıralı (KL): quadratic weighted kappa (QWK), ortalama mutlak derece hatası (MAE),
-  komşu (|fark|=1) ve uzak (|fark|>=2) derece karışıklık oranları
-- Olasılık tabanlı: one-vs-rest macro/micro ROC AUC, macro PR AUC (average precision)
-- Sınıf bazında: precision, recall (= duyarlılık), özgüllük, F1, destek
+The same function is used for every model, so the comparison is fair.
+- General: accuracy, balanced accuracy, macro/weighted precision-recall-F1, Cohen kappa, MCC
+- Ordinal (KL): quadratic weighted kappa (QWK), mean absolute grade error (MAE),
+  adjacent (|diff|=1) and distant (|diff|>=2) grade confusion rates
+- Probability based: one-vs-rest macro/micro ROC AUC, macro PR AUC (average precision)
+- Per class: precision, recall (= sensitivity), specificity, F1, support
 """
 from __future__ import annotations
 
@@ -30,14 +30,14 @@ def ordinal_errors(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
     d = np.abs(np.asarray(y_true) - np.asarray(y_pred))
     n_err = int((d > 0).sum())
     return {"mae_grade": float(d.mean()),
-            "adjacent_error_rate": float((d == 1).mean()),     # tüm örnekler içinde
+            "adjacent_error_rate": float((d == 1).mean()),     # over all samples
             "distant_error_rate": float((d >= 2).mean()),
             "adjacent_share_of_errors": float((d == 1).sum() / n_err) if n_err else 0.0}
 
 
 def compute_metrics(y_true, y_pred, y_prob: np.ndarray | None = None,
                     num_classes: int = C.NUM_CLASSES) -> dict:
-    """Tek bir sözlükte tüm özet metrikler."""
+    """All summary metrics in one dictionary."""
     y_true, y_pred = np.asarray(y_true), np.asarray(y_pred)
     labels = list(range(num_classes))
     m = {
@@ -58,7 +58,7 @@ def compute_metrics(y_true, y_pred, y_prob: np.ndarray | None = None,
             m["roc_auc_macro"] = roc_auc_score(Y, y_prob, average="macro", multi_class="ovr")
             m["roc_auc_micro"] = roc_auc_score(Y, y_prob, average="micro", multi_class="ovr")
             m["pr_auc_macro"] = average_precision_score(Y, y_prob, average="macro")
-        except ValueError:  # bir sınıf hiç yoksa
+        except ValueError:  # a class is absent
             m["roc_auc_macro"] = m["roc_auc_micro"] = m["pr_auc_macro"] = float("nan")
     return {k: float(v) for k, v in m.items()}
 
@@ -78,5 +78,5 @@ def per_class_report(y_true, y_pred, num_classes: int = C.NUM_CLASSES) -> pd.Dat
 
 def confusion(y_true, y_pred, normalize: str | None = None,
               num_classes: int = C.NUM_CLASSES) -> np.ndarray:
-    """Satırlar gerçek, sütunlar tahmin. normalize='true' -> satır bazında oran."""
+    """Rows are true labels, columns predictions. normalize='true' -> row-wise rates."""
     return confusion_matrix(y_true, y_pred, labels=list(range(num_classes)), normalize=normalize)

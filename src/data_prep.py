@@ -1,14 +1,14 @@
-"""Aşama 0-2: veri indirme, bütünlük özeti (SHA256), kneeKL224 klasörünün çıkarılması
-ve resmi train/val/test dosya listelerinin oluşturulması.
+"""Stages 0-2: data download, integrity checksum (SHA256), extraction of the kneeKL224 folder
+and creation of the official train/val/test file lists.
 
-Elle müdahale gerektirmez. Örnek kullanım (Colab):
-    python -m src.data_prep --url "<Excel dosyasındaki doğrudan indirme bağlantısı>"
+No manual steps are needed. Example usage (Colab):
+    python -m src.data_prep --url "<direct download link from the Excel file>"
     python -m src.data_prep --zip /content/drive/MyDrive/KneeXrayData.zip
 
-Notlar
-- Resmi bölme AYNEN kullanılır (VS13 kullanım notu). Burada yeniden bölme yapılmaz.
-- Görüntü olmayan / gereksiz dosyalar (Thumbs.db vb.) listeye alınmaz ve sayısı raporlanır.
-- Dosya listeleri bir kez kaydedilir; sonraki tüm deneyler aynı listeleri okur.
+Notes
+- The official split is used AS IS (VS13 usage note). No re-splitting is done here.
+- Non-image / junk files (Thumbs.db etc.) are left out of the lists and their number is reported.
+- The file lists are saved once; every later experiment reads the same lists.
 """
 from __future__ import annotations
 
@@ -28,13 +28,13 @@ from .utils import get_logger, load_json, save_json
 
 log = get_logger("data_prep", C.LOG_DIR)
 
-# OAI hasta kimlikleri 7 haneli sayılardır (ör. 9001695). Dosya adının başındaki
-# sayı dizisi hasta kimliği, hemen ardından gelen L/R harfi diz tarafı kabul edilir.
-# Desen tutmazsa kimlik boş bırakılır ve bu durum denetimde raporlanır.
+# OAI patient IDs are 7-digit numbers (e.g. 9001695). The digit sequence at the start of the file name
+# is taken as the patient ID and the L/R letter right after it as the knee side.
+# If the pattern does not match, the ID is left empty and this is reported in the audit.
 PATIENT_RE = re.compile(r"^(?P<pid>\d{5,})[_\-]?(?P<side>[LRlr])?")
 
 
-# --------------------------------------------------------------------------- indirme
+# --------------------------------------------------------------------------- download
 def sha256sum(path: Path, chunk: int = 1 << 22) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -44,14 +44,14 @@ def sha256sum(path: Path, chunk: int = 1 << 22) -> str:
 
 
 def download(url: str, dest: Path) -> Path:
-    """Yönlendirmeleri izleyerek (curl -L) ve kesintide kaldığı yerden devam ederek indirir."""
+    """Downloads following redirects (curl -L) and resumes after an interruption."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if shutil.which("curl"):
         cmd = ["curl", "-L", "--fail", "--retry", "5", "--retry-delay", "5",
                "-C", "-", "-o", str(dest), url]
-        log.info("İndiriliyor: %s", " ".join(cmd))
+        log.info("Downloading: %s", " ".join(cmd))
         subprocess.run(cmd, check=True)
-    else:  # curl yoksa requests ile
+    else:  # requests if curl is missing
         import requests
         with requests.get(url, stream=True, allow_redirects=True, timeout=60) as r:
             r.raise_for_status()
@@ -61,15 +61,15 @@ def download(url: str, dest: Path) -> Path:
     return dest
 
 
-# --------------------------------------------------------------------------- çıkarma
+# --------------------------------------------------------------------------- extraction
 def _is_target_member(name: str) -> bool:
     low = name.replace("\\", "/").lower()
     return f"{C.DATASET_SUBDIR.lower()}/" in low and "__macosx" not in low
 
 
 def extract_target(zip_path: Path, out_dir: Path, depth: int = 0) -> int:
-    """Arşivden yalnızca kneeKL224 altındaki dosyaları çıkarır. kneeKL224 doğrudan
-    bulunamazsa iç içe ZIP'lere iner (en fazla 3 seviye). Çıkarılan dosya sayısını döndürür."""
+    """Extracts only the files under kneeKL224 from the archive. If kneeKL224 is not found directly,
+    descends into nested ZIPs (at most 3 levels). Returns the number of extracted files."""
     if depth > 3:
         return 0
     n = 0
@@ -77,19 +77,19 @@ def extract_target(zip_path: Path, out_dir: Path, depth: int = 0) -> int:
         names = zf.namelist()
         targets = [m for m in names if _is_target_member(m) and not m.endswith("/")]
         if targets:
-            log.info("%s içinde %d hedef dosya bulundu, çıkarılıyor...", zip_path.name, len(targets))
+            log.info("%s: found %d target files, extracting...", zip_path.name, len(targets))
             for m in targets:
                 zf.extract(m, out_dir)
             return len(targets)
         inner = [m for m in names if m.lower().endswith(".zip") and "__macosx" not in m.lower()]
-        # kneeKL224 adını taşıyan iç ZIP'e öncelik ver
+        # prefer an inner ZIP named after kneeKL224
         inner.sort(key=lambda m: (C.DATASET_SUBDIR.lower() not in m.lower(), "kl" not in m.lower()))
         for m in inner:
-            log.info("İç arşive iniliyor: %s", m)
+            log.info("Descending into inner archive: %s", m)
             tmp_dir = C.RAW_DIR / f"_nested_{depth}"
             tmp_dir.mkdir(parents=True, exist_ok=True)
             inner_path = Path(zf.extract(m, tmp_dir))
-            # İç ZIP'in adı kneeKL224.zip ise içerik kökte olabilir; o durumda hepsini aç.
+            # If the inner ZIP is called kneeKL224.zip, the content may be at its root; then extract everything.
             if Path(m).stem.lower() == C.DATASET_SUBDIR.lower():
                 with zipfile.ZipFile(inner_path) as izf:
                     has_prefix = any(_is_target_member(x) for x in izf.namelist())
@@ -105,17 +105,17 @@ def extract_target(zip_path: Path, out_dir: Path, depth: int = 0) -> int:
 
 
 def locate_dataset_root(base: Path) -> Path:
-    """base altında train/val/test alt klasörleri olan kneeKL224 klasörünü bulur."""
+    """Finds the kneeKL224 folder with train/val/test subfolders under base."""
     candidates = [p for p in base.rglob("*") if p.is_dir() and p.name.lower() == C.DATASET_SUBDIR.lower()]
     for c in candidates:
         subs = {d.name.lower() for d in c.iterdir() if d.is_dir()}
         if {"train", "test"} <= {C.SPLIT_ALIASES.get(s, s) for s in subs}:
             return c
-    raise FileNotFoundError(f"{base} altında train/val/test içeren '{C.DATASET_SUBDIR}' klasörü bulunamadı. "
-                            f"Bulunan adaylar: {candidates}")
+    raise FileNotFoundError(f"No '{C.DATASET_SUBDIR}' folder with train/val/test found under {base}. "
+                            f"Candidates found: {candidates}")
 
 
-# --------------------------------------------------------------------------- dosya listesi
+# --------------------------------------------------------------------------- file list
 def parse_patient(filename: str) -> tuple[str | None, str | None]:
     m = PATIENT_RE.match(Path(filename).stem)
     if not m:
@@ -125,17 +125,17 @@ def parse_patient(filename: str) -> tuple[str | None, str | None]:
 
 
 def build_file_list(root: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Resmi klasör yapısından (split/sınıf/dosya) liste üretir.
-    Dönüş: (görüntü listesi, atlanan dosyalar listesi)."""
+    """Builds the list from the official folder structure (split/class/file).
+    Returns: (image list, list of skipped files)."""
     rows, skipped = [], []
     for split_dir in sorted(p for p in root.iterdir() if p.is_dir()):
         split = C.SPLIT_ALIASES.get(split_dir.name.lower())
         if split is None:
-            log.warning("Tanınmayan klasör atlandı: %s", split_dir)
+            log.warning("Skipped unrecognized folder: %s", split_dir)
             continue
         for cls_dir in sorted(p for p in split_dir.iterdir() if p.is_dir()):
             if not cls_dir.name.isdigit() or int(cls_dir.name) >= C.NUM_CLASSES:
-                log.warning("Tanınmayan sınıf klasörü atlandı: %s", cls_dir)
+                log.warning("Skipped unrecognized class folder: %s", cls_dir)
                 continue
             label = int(cls_dir.name)
             for f in sorted(cls_dir.iterdir()):
@@ -143,10 +143,10 @@ def build_file_list(root: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
                     continue
                 rel = f.relative_to(root).as_posix()
                 if f.name.lower() in C.JUNK_FILES or f.suffix.lower() not in C.IMAGE_EXTS:
-                    skipped.append({"split": split, "relpath": rel, "reason": "görüntü değil / gereksiz dosya"})
+                    skipped.append({"split": split, "relpath": rel, "reason": "not an image / junk file"})
                     continue
                 if f.stat().st_size == 0:
-                    skipped.append({"split": split, "relpath": rel, "reason": "boş dosya (0 bayt)"})
+                    skipped.append({"split": split, "relpath": rel, "reason": "empty file (0 bytes)"})
                     continue
                 pid, side = parse_patient(f.name)
                 rows.append({"split": split, "label": label, "class_name": C.CLASS_NAMES[label],
@@ -165,13 +165,13 @@ def save_split_lists(df: pd.DataFrame, root: Path) -> None:
         df[df.split == s][["relpath", "label", "class_name", "patient_id", "side"]].to_csv(
             C.SPLITS_DIR / f"{s}.csv", index=False)
     save_json({"dataset_root": str(root), "created": datetime.now().isoformat(timespec="seconds"),
-               "note": "Resmi kneeKL224 bölmesi aynen kullanıldı; bu listeler tüm deneylerde sabittir."},
+               "note": "The official kneeKL224 split was used as is; these lists are fixed for all experiments."},
               C.SPLITS_DIR / "split_info.json")
-    log.info("Dosya listeleri kaydedildi: %s", C.SPLITS_DIR)
+    log.info("File lists saved: %s", C.SPLITS_DIR)
 
 
 def get_dataset_root() -> Path:
-    """Sonraki aşamalar veri köküne buradan erişir."""
+    """Later stages reach the data root from here."""
     info = C.SPLITS_DIR / "split_info.json"
     if info.exists():
         p = Path(load_json(info)["dataset_root"])
@@ -181,9 +181,9 @@ def get_dataset_root() -> Path:
 
 
 def ensure_data(url: str | None = None) -> Path:
-    """Notebook'ların tek veri çağrısı. Sırayla: (1) görüntüler oturum diskinde zaten açıksa hiçbir şey yapma;
-    (2) Drive'daki arşiv kopyası varsa onu oturum diskine kopyalayıp aç; (3) yoksa bağlantıdan indir, arşivi
-    Drive'a bir kez kaydet ve aç. Dosya listeleri (outputs/splits) yeniden üretilmez: bölme bir kez yapıldı."""
+    """The notebooks' single data call. In order: (1) if the images are already extracted on the session disk, do nothing;
+    (2) if there is an archive copy on Drive, copy it to the session disk and extract it; (3) otherwise download it, save the
+    archive to Drive once and extract it. The file lists (outputs/splits) are not regenerated: the split was made once."""
     info_p = C.AUDIT_DIR / "download_info.json"
     info = load_json(info_p) if info_p.exists() else {}
     if C.EXTRACT_DIR.exists() and any(C.EXTRACT_DIR.rglob(C.DATASET_SUBDIR)):
@@ -192,37 +192,37 @@ def ensure_data(url: str | None = None) -> Path:
     cached = C.ARCHIVE_CACHE / C.ARCHIVE_NAME
     local = C.RAW_DIR / C.ARCHIVE_NAME
     if cached.exists():
-        log.info("Arşiv Drive önbelleğinden kopyalanıyor (%.1f GB)...", cached.stat().st_size / 1e9)
+        log.info("Copying the archive from the Drive cache (%.1f GB)...", cached.stat().st_size / 1e9)
         shutil.copyfile(cached, local)
         if local.stat().st_size != (info.get("archive_bytes") or C.ARCHIVE_BYTES):
-            raise RuntimeError("Önbellekteki arşivin boyutu kayıtla uyuşmuyor; dosyayı silip yeniden indirin.")
+            raise RuntimeError("The cached archive size does not match the record; delete the file and download again.")
     else:
         url = url or info.get("download_url") or C.DATASET_URL
         download(url, local)
         digest = sha256sum(local)
         expected = info.get("sha256") or C.ARCHIVE_SHA256
         if digest != expected:
-            raise ValueError(f"SHA256 uyuşmuyor! beklenen={expected} bulunan={digest}")
+            raise ValueError(f"SHA256 mismatch! expected={expected} found={digest}")
         try:
             C.ARCHIVE_CACHE.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(local, cached)
-            log.info("Arşiv bir sonraki oturumlar için kaydedildi: %s", cached)
+            log.info("Archive saved for later sessions: %s", cached)
         except OSError as e:
-            log.warning("Arşiv Drive'a kaydedilemedi (%s); bir sonraki oturumda yeniden indirilecek.", e)
+            log.warning("Could not save the archive to Drive (%s); it will be downloaded again next session.", e)
     if extract_target(local, C.EXTRACT_DIR) == 0:
-        raise RuntimeError("Arşivde kneeKL224 bulunamadı.")
-    local.unlink(missing_ok=True)   # oturum diskinde yer aç
+        raise RuntimeError("kneeKL224 not found in the archive.")
+    local.unlink(missing_ok=True)   # free space on the session disk
     return get_dataset_root()
 
 
-# --------------------------------------------------------------------------- ana akış
+# --------------------------------------------------------------------------- main flow
 def main(argv=None) -> None:
-    ap = argparse.ArgumentParser(description="VS13 veri indirme ve hazırlama")
+    ap = argparse.ArgumentParser(description="VS13 data download and preparation")
     src = ap.add_mutually_exclusive_group()
-    src.add_argument("--url", help="KneeXrayData.zip doğrudan indirme bağlantısı")
-    src.add_argument("--zip", type=Path, help="Önceden indirilmiş arşivin yolu (ör. Drive)")
-    ap.add_argument("--expected-sha256", default=None, help="Varsa beklenen SHA256 özeti")
-    ap.add_argument("--skip-extract", action="store_true", help="Veri zaten açıksa yalnızca liste üret")
+    src.add_argument("--url", help="Direct download link of KneeXrayData.zip")
+    src.add_argument("--zip", type=Path, help="Path of an already downloaded archive (e.g. on Drive)")
+    ap.add_argument("--expected-sha256", default=None, help="Expected SHA256 checksum, if known")
+    ap.add_argument("--skip-extract", action="store_true", help="Only build the lists if the data are already extracted")
     args = ap.parse_args(argv)
     C.ensure_dirs()
 
@@ -236,23 +236,23 @@ def main(argv=None) -> None:
         elif args.zip:
             zip_path = args.zip
         else:
-            ap.error("--url veya --zip verilmeli (ya da --skip-extract)")
-        log.info("SHA256 hesaplanıyor (birkaç dakika sürebilir)...")
+            ap.error("--url or --zip must be given (or --skip-extract)")
+        log.info("Computing SHA256 (may take a few minutes)...")
         digest = sha256sum(zip_path)
         info.update({"archive": zip_path.name, "archive_bytes": zip_path.stat().st_size,
                      "sha256": digest, "downloaded_at": datetime.now().isoformat(timespec="seconds")})
         if args.expected_sha256 and digest.lower() != args.expected_sha256.lower():
-            raise ValueError(f"SHA256 uyuşmuyor! beklenen={args.expected_sha256} bulunan={digest}")
+            raise ValueError(f"SHA256 mismatch! expected={args.expected_sha256} found={digest}")
         log.info("SHA256 = %s", digest)
-        try:   # sonraki oturumlar internetten değil buradan kopyalar
+        try:   # later sessions copy from here instead of the internet
             C.ARCHIVE_CACHE.mkdir(parents=True, exist_ok=True)
             if not (C.ARCHIVE_CACHE / C.ARCHIVE_NAME).exists():
                 shutil.copyfile(zip_path, C.ARCHIVE_CACHE / C.ARCHIVE_NAME)
         except OSError as e:
-            log.warning("Arşiv önbelleğe kaydedilemedi: %s", e)
+            log.warning("Could not save the archive to the cache: %s", e)
         n = extract_target(zip_path, C.EXTRACT_DIR)
         if n == 0:
-            raise RuntimeError("Arşivde kneeKL224 bulunamadı. Arşiv içeriğini kontrol edin.")
+            raise RuntimeError("kneeKL224 not found in the archive. Check the archive contents.")
         info["extracted_files"] = n
 
     root = locate_dataset_root(C.EXTRACT_DIR)
@@ -267,7 +267,7 @@ def main(argv=None) -> None:
     if args.skip_extract and prev.exists():
         info = {**load_json(prev), **info}
     save_json(info, prev)
-    log.info("Görüntü sayısı: %d | atlanan: %d | bölmeler: %s",
+    log.info("Images: %d | skipped: %d | splits: %s",
              len(df), len(skipped), info["split_counts"])
 
 

@@ -1,7 +1,7 @@
-"""results.csv yönetimi: her model ve seed için tek satır (proje belgesinin istediği sütunlar).
+"""results.csv management: one row per model and seed (the columns the project brief asks for).
 
-Aynı (model_name, seed) satırı tekrar yazılırsa günceller; test metrikleri yalnızca
-final değerlendirme aşamasında ayrı olarak eklenir (update_test_metrics).
+Writing the same (model_name, seed) row again updates it; test metrics are added separately, only
+in the final evaluation stage (update_test_metrics).
 """
 from __future__ import annotations
 
@@ -44,11 +44,11 @@ def upsert_result(row: dict, val_metrics: dict | None = None) -> pd.DataFrame:
 
 
 def update_test_metrics(model_name: str, seed: int, test_metrics: dict) -> pd.DataFrame:
-    """YALNIZCA final değerlendirmede çağrılır."""
+    """Called ONLY in the final evaluation."""
     df = _load()
     mask = (df.model_name == model_name) & (df.seed == seed)
     if not mask.any():
-        raise KeyError(f"{model_name}/{seed} results.csv içinde yok")
+        raise KeyError(f"{model_name}/{seed} not in results.csv")
     for k, v in test_metrics.items():
         col = f"test_{k}"
         if col not in df.columns:

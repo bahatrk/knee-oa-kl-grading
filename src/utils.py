@@ -1,4 +1,4 @@
-"""Tekrarlanabilirlik, loglama ve ortam bilgisi yardımcıları."""
+"""Helpers for reproducibility, logging and environment information."""
 from __future__ import annotations
 
 import json
@@ -16,7 +16,7 @@ import numpy as np
 
 
 def set_seed(seed: int = 42, deterministic: bool = True) -> None:
-    """Python, NumPy ve (varsa) PyTorch rastgelelik kaynaklarını sabitler."""
+    """Fix the Python, NumPy and (if present) PyTorch random sources."""
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
@@ -72,7 +72,7 @@ def _json_default(o: Any) -> Any:
 
 
 def env_info() -> dict:
-    """Rapora yazılacak donanım / yazılım bilgisi."""
+    """Hardware / software information for the report."""
     info = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "python": sys.version.split()[0],

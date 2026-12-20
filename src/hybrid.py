@@ -1,17 +1,17 @@
-"""Hibrit model: farklı mimarilerin olasılık düzeyinde birleştirilmesi (ensemble).
+"""Hybrid model: probability-level fusion (ensemble) of different architectures.
 
-Üyeler (zaten eğitilmiş, `__opt` modelleri): Orig (özgün), DeiT (Transformer), ConvNeXt, ResNet50.
-Yeni eğitim gerekmez: kayıtlı doğrulama olasılıkları (val_probs.npy) birleştirilir; her seed için o seed'in
-üyeleri birleştirilir, böylece sonuç 3 seed ortalaması ± std olarak verilir.
+Members (already trained `__opt` models): Orig (original), DeiT (Transformer), ConvNeXt, ResNet50.
+No new training is needed: the saved validation probabilities (val_probs.npy) are fused; for each seed the members of
+that seed are fused, so the result is reported as a 3-seed mean ± std.
 
-Birleştirme (füzyon) yöntemleri:
-  mean        eşit ağırlıklı olasılık ortalaması (yumuşak oylama), parametresiz
-  weighted    üye ağırlıkları doğrulama kümesinde macro F1'i en büyükleyecek şekilde seçilir (adım 0.1'lik simpleks ızgarası)
-  stack       üyelerin log-olasılıkları üzerinde çok sınıflı lojistik regresyon (meta-öğrenici), doğrulamada öğrenilir
-  mean_ord    `mean` olasılıkları + sıralı karar kuralı: beklenen mutlak derece hatasını en küçükleyen sınıf (medyan)
+Fusion methods:
+  mean        equal-weight probability average (soft voting), no parameters
+  weighted    member weights chosen to maximize validation macro F1 (simplex grid with step 0.1)
+  stack       multinomial logistic regression on the members' log-probabilities (meta-learner), fitted on validation
+  mean_ord    `mean` probabilities + an ordinal decision rule: the class that minimizes the expected absolute grade error (median)
 
-Ağırlıklar ve meta-öğrenici YALNIZCA doğrulama verisinde öğrenilir (test kullanılmaz). Doğrulamada raporlanan sayı
-iyimser olmasın diye öğrenilen yöntemler için 5 katlı çapraz doğrulama ile elde edilen "katman dışı" tahminler kullanılır.
+Weights and the meta-learner are learned ONLY on validation data (test not used). So that the number reported on validation
+is not optimistic, learned methods use out-of-fold predictions from 5-fold cross-validation.
 """
 from __future__ import annotations
 
@@ -40,14 +40,14 @@ def load(name: str, seed: int, split: str = "val"):
 
 
 def ordinal_decode(p: np.ndarray) -> np.ndarray:
-    """argmin_j Σ_k p_k |k-j|  (beklenen mutlak derece hatasını en küçükleyen sınıf)."""
+    """argmin_j Σ_k p_k |k-j|  (the class that minimizes the expected absolute grade error)."""
     k = np.arange(p.shape[1])
     cost = (p[:, :, None] * np.abs(k[None, :, None] - k[None, None, :])).sum(axis=1)
     return cost.argmin(axis=1)
 
 
 def _simplex_grid(m: int, step: float = 0.1):
-    """Toplamı 1 olan, adımı `step` olan tüm ağırlık vektörleri (m üye)."""
+    """All weight vectors that sum to 1 with step `step` (m members)."""
     n = int(round(1 / step))
     for c in itertools.product(range(n + 1), repeat=m - 1):
         if sum(c) <= n:
@@ -55,7 +55,7 @@ def _simplex_grid(m: int, step: float = 0.1):
 
 
 def fit_weights(Ps: list[np.ndarray], y: np.ndarray) -> np.ndarray:
-    """Ağırlıklar >=0, toplamı 1. Seçim ölçütü: doğrulama macro F1 (proje kuralı); eşitlikte eşit ağırlığa en yakın olan."""
+    """Weights >= 0, sum to 1. Selection criterion: validation macro F1 (project rule); ties go to the one closest to equal weights."""
     P = np.stack(Ps)  # (m,n,K)
     equal = np.full(len(Ps), 1 / len(Ps))
     best_w, best_key = equal, None
@@ -73,7 +73,7 @@ def _stack_features(Ps):
 
 
 def fit_stack(Ps, y, C_grid=(0.01, 0.1, 1.0), seed: int = C.SEED):
-    """Meta-öğrenici: C, doğrulama içi iç çapraz doğrulamayla macro F1'e göre seçilir (proje kuralı)."""
+    """Meta-learner: C is chosen by macro F1 with inner cross-validation within validation (project rule)."""
     X = _stack_features(Ps)
     skf = StratifiedKFold(3, shuffle=True, random_state=seed)
     best, best_c = -np.inf, C_grid[0]
@@ -95,7 +95,7 @@ def predict_stack(model, Ps):
 
 
 def fuse(method: str, Ps: list[np.ndarray], params: dict | None = None):
-    """Eğitilmiş/parametresiz füzyonu uygular. Döndürür: (olasılıklar, tahmin sınıfları)."""
+    """Applies a fitted or parameter-free fusion. Returns: (probabilities, predicted classes)."""
     if method in ("mean", "mean_ord"):
         p = np.mean(Ps, axis=0)
     elif method == "weighted":
@@ -117,7 +117,7 @@ def fit(method: str, Ps, y, seed: int = C.SEED) -> dict:
 
 
 def oof_predict(method: str, Ps, y, seed: int = C.SEED, k: int = 5):
-    """Doğrulama için dürüst tahmin: öğrenilen yöntemlerde 5 katlı çapraz doğrulama (katman dışı)."""
+    """Honest validation estimate: 5-fold cross-validation (out-of-fold) for learned methods."""
     if method in ("mean", "mean_ord"):
         return fuse(method, Ps)
     prob = np.zeros((len(y), C.NUM_CLASSES))
@@ -155,12 +155,12 @@ def run_all(seeds=C.SEEDS, members=tuple(MEMBERS), methods=METHODS) -> pd.DataFr
 
 
 def choose_final(summ: pd.DataFrame | None = None) -> dict:
-    """Kural (test görülmeden): 3 seed ortalama doğrulama (katman dışı) macro F1'i en yüksek (yöntem, üye kümesi)."""
+    """Rule (before the test set is seen): the (method, member set) with the highest 3-seed mean validation (out-of-fold) macro F1."""
     if summ is None:
         summ = pd.read_csv(C.OUTPUT_DIR / "hybrid_val_summary.csv")
     top = summ.iloc[0]
     out = {"method": top.method, "members": top.members.split("+"), "val_macro_f1_mean": float(top.macro_f1_mean),
            "val_macro_f1_std": float(top.macro_f1_std), "n_configs_compared": int(len(summ)),
-           "rule": "en yüksek 3-seed ortalama doğrulama macro F1 (öğrenilen yöntemlerde katman dışı); test kullanılmadı"}
+           "rule": "highest 3-seed mean validation macro F1 (out-of-fold for learned methods); test set not used"}
     save_json(out, C.OUTPUT_DIR / "hybrid_choice.json")
     return out

@@ -1,18 +1,18 @@
-"""Özgün model: KneeOrdinalNet  (ConvNeXt-Tiny omurgası + 4 bu veriye özgü bileşen).
+"""Original model: KneeOrdinalNet  (ConvNeXt-Tiny backbone + 4 components specific to this data).
 
-Omurga: ConvNeXt-Tiny (ImageNet ağırlıklı, timm `convnext_tiny.fb_in1k`, 4 aşamalı özellik çıkarıcı).
-Bileşenler (her biri bir anahtarla açılıp kapanır, ablasyon için):
+Backbone: ConvNeXt-Tiny (ImageNet weights, timm `convnext_tiny.fb_in1k`, 4-stage feature extractor).
+Components (each switched on/off with a flag, for the ablation):
 
- A  use_input_norm : görüntü başına kontrast standardizasyonu
-      Veri özelliği: pozlama/parlaklık farkları (denetimde 136 koyu görüntü, geniş parlaklık dağılımı).
- B  use_multiscale : 3 derinlikten (aşama 2, 3, 4) ortalama+maks havuzlanmış özelliklerin birleştirilmesi
-      Veri özelliği: osteofitler küçük/ince ayrıntı (sığ katman, maks havuzlama), eklem aralığı daralması geniş yapı
-      (derin katman). Yalnızca son aşamaya bakmak ince bulguları kaybeder.
- C  use_row_attn   : eklem hattı satır dikkati (genişlik boyunca özetleyip satırları ağırlıklandırır)
-      Veri özelliği: tanısal ipucu femur ile tibia arasındaki YATAY eklem hattında; hattın dikey konumu
-      hastanın pozisyonuna göre değişir; yatay özetleme hattın yanal konumundan bağımsızdır.
- D  ordinal kayıp (OrdinalLoss, train.py'de loss='ordinal'): Gauss yumuşak etiket + beklenen-derece L1 terimi
-      Veri özelliği: KL sıralıdır; hataların çoğu komşu derecededir, uzak derece hataları daha maliyetlidir.
+ A  use_input_norm : per-image contrast standardization
+      Data property: exposure/brightness differences (136 dark images in the audit, a wide brightness distribution).
+ B  use_multiscale : fusion of average+max pooled features from 3 depths (stages 2, 3, 4)
+      Data property: osteophytes are small/fine detail (shallow layer, max pooling); joint-space narrowing is a wide structure
+      (deep layer). Looking only at the last stage loses fine findings.
+ C  use_row_attn   : joint-line row attention (summarizes along the width and weights the rows)
+      Data property: the diagnostic cue lies on the HORIZONTAL joint line between femur and tibia; the line's vertical position
+      varies with patient positioning; horizontal summarizing is independent of the line's lateral position.
+ D  ordinal loss (OrdinalLoss, loss='ordinal' in train.py): Gaussian soft labels + an expected-grade L1 term
+      Data property: KL is ordinal; most errors are between adjacent grades, and distant-grade errors cost more.
 """
 from __future__ import annotations
 
@@ -27,20 +27,20 @@ BACKBONE = "convnext_tiny.fb_in1k"
 
 
 def per_image_standardize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """(B,C,H,W): her görüntüyü kendi ortalama/std'siyle standartlaştırır. Veri seti normalizasyonu
-    kanal başına afin olduğundan sonuç, ham görüntünün standartlaştırılmasıyla aynıdır (parlaklık/kontrast
-    değişimine değişmez)."""
+    """(B,C,H,W): standardizes each image with its own mean/std. Dataset normalization is a per-channel affine map,
+    so the result equals standardizing the raw image (invariant to brightness/contrast
+    changes)."""
     m = x.mean(dim=(2, 3), keepdim=True)
     s = x.std(dim=(2, 3), keepdim=True)
     return (x - m) / (s + eps)
 
 
 class RowAttention(nn.Module):
-    """Eklem hattı satır dikkati.
+    """Joint-line row attention.
 
-    Özellik haritası (B,C,H,W) -> her satır için genişlik boyunca ortalama ve maks özeti (B,2C,H) ->
-    dikey eksende 1B evrişimler (komşu satır bağlamı) -> satır başına tek skor -> kapı 2*sigmoid(z).
-    Son evrişim sıfırla başlatılır: eğitim başında kapı 1 (kimlik dönüşümü), önceden eğitilmiş omurga bozulmaz.
+    Feature map (B,C,H,W) -> mean and max summary along the width for each row (B,2C,H) ->
+    1D convolutions along the vertical axis (neighbouring-row context) -> one score per row -> gate 2*sigmoid(z).
+    The last convolution is initialized to zero: the gate is 1 at the start of training (identity), so the pretrained backbone is not disturbed.
     """
 
     def __init__(self, channels: int, reduction: int = 8, kernel: int = 3):
@@ -55,7 +55,7 @@ class RowAttention(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         r = torch.cat([x.mean(dim=3), x.amax(dim=3)], dim=1)       # (B,2C,H)
         g = 2.0 * torch.sigmoid(self.net(r))                        # (B,1,H)
-        self.last_gate = g.detach()                                 # açıklanabilirlik için
+        self.last_gate = g.detach()                                 # for explainability
         return x * g.unsqueeze(-1)
 
 
@@ -68,17 +68,17 @@ class KneeOrdinalNet(nn.Module):
         self.use_input_norm, self.use_multiscale, self.use_row_attn = use_input_norm, use_multiscale, use_row_attn
         self.out_indices = (1, 2, 3) if use_multiscale else (3,)
         self.backbone = timm.create_model(backbone, pretrained=pretrained, features_only=True,
-                                          out_indices=self.out_indices)       # önce omurga (parametre sırası)
+                                          out_indices=self.out_indices)       # backbone first (parameter order)
         chs = self.backbone.feature_info.channels()
         self.row_attn = nn.ModuleList([RowAttention(c) for c in chs]) if use_row_attn else None
-        mult = 2 if use_multiscale else 1                      # ortalama (+ maks) havuzlama
+        mult = 2 if use_multiscale else 1                      # average (+ max) pooling
         self.norms = nn.ModuleList([nn.LayerNorm(c * mult) for c in chs])
         self.drop = nn.Dropout(drop)
         self.head = nn.Linear(sum(c * mult for c in chs), num_classes)
         self.pretrained_cfg = getattr(self.backbone, "pretrained_cfg", {})
 
     def new_parameters(self):
-        """Omurga dışındaki (bu çalışmada eklenen) tüm parametreler."""
+        """All parameters outside the backbone (added in this work)."""
         bb = {id(p) for p in self.backbone.parameters()}
         return [p for p in self.parameters() if id(p) not in bb]
 
@@ -98,10 +98,10 @@ class KneeOrdinalNet(nn.Module):
 
 
 class OrdinalLoss(nn.Module):
-    """Bileşen D: Gauss yumuşak etiketli çapraz entropi + beklenen derece üzerinde smooth-L1.
+    """Component D: cross entropy with Gaussian soft labels + smooth-L1 on the expected grade.
 
-    q_k ∝ exp(-(k-y)^2 / (2σ^2)): doğru dereceye komşu derecelere kısmi olasılık verilir, uzak derecelere hemen
-    hiç verilmez -> uzak hata daha çok cezalandırılır. L1 terimi E[k]=Σ k·p_k'yi gerçek dereceye çeker (MAE ile uyumlu).
+    q_k ∝ exp(-(k-y)^2 / (2σ^2)): grades adjacent to the true grade get partial probability, distant grades get almost
+    none -> distant errors are penalized more. The L1 term pulls E[k]=Σ k·p_k towards the true grade (consistent with MAE).
     """
 
     def __init__(self, sigma: float = 0.75, lam: float = 0.3, num_classes: int = C.NUM_CLASSES):
@@ -118,42 +118,42 @@ class OrdinalLoss(nn.Module):
         return ce + self.lam * F.smooth_l1_loss(expected, y.float())
 
 
-# --------------------------------------------------------------------------- varyantlar
-# Tasarım günlüğü (sıralı sürümler) ve ablasyonlar. Her varyant: model anahtarları + kayıp.
+# --------------------------------------------------------------------------- variants
+# Design log (ordered versions) and ablations. Each variant: model flags + loss.
 VARIANTS: dict[str, dict] = {
     "Orig_v1":   dict(model=dict(use_input_norm=False, use_multiscale=True, use_row_attn=False), loss="ce+sampler"),
     "Orig_v2":   dict(model=dict(use_input_norm=False, use_multiscale=True, use_row_attn=True), loss="ce+sampler"),
     "Orig_v3":   dict(model=dict(use_input_norm=False, use_multiscale=True, use_row_attn=True), loss="ordinal+sampler"),
     "Orig_full": dict(model=dict(use_input_norm=True, use_multiscale=True, use_row_attn=True), loss="ordinal+sampler"),
-    # ablasyonlar: tam modelden TEK bileşen çıkarılır / basitiyle değiştirilir
+    # ablations: ONE component is removed from the full model / replaced by a simpler one
     "Orig_noMS":   dict(model=dict(use_input_norm=True, use_multiscale=False, use_row_attn=True), loss="ordinal+sampler"),
     "Orig_noRow":  dict(model=dict(use_input_norm=True, use_multiscale=True, use_row_attn=False), loss="ordinal+sampler"),
     "Orig_noOrd":  dict(model=dict(use_input_norm=True, use_multiscale=True, use_row_attn=True), loss="ce+sampler"),
-    # kontrol: hiçbir özgün bileşen yok (son aşama + ortalama havuzlama + CE) = ConvNeXt-Tiny; özgün modelin Optuna
-    # hiperparametreleriyle -> "fark tasarımdan mı, hiperparametrelerden mi?" sorusunu ayırır
+    # control: no original component (last stage + average pooling + CE) = ConvNeXt-Tiny; with the original model's Optuna
+    # hyperparameters -> separates "is the difference due to the design or to the hyperparameters?"
     "Orig_base": dict(model=dict(use_input_norm=False, use_multiscale=False, use_row_attn=False), loss="ce+sampler"),
-    # "kontrast standardizasyonu çıkarıldı" ablasyonu = Orig_v3 (aynı yapılandırma; ayrı koşu açılmaz)
+    # the "contrast standardization removed" ablation = Orig_v3 (same configuration; no separate run)
 }
 DESIGN_LOG = ["Orig_v1", "Orig_v2", "Orig_v3", "Orig_full"]
-ABLATIONS = {"full": "Orig_full", "- çok ölçekli birleştirme": "Orig_noMS", "- satır dikkati": "Orig_noRow",
-             "- ordinal kayıp (yerine CE)": "Orig_noOrd", "- girişte kontrast standardizasyonu": "Orig_v3"}
+ABLATIONS = {"full": "Orig_full", "- multi-scale fusion": "Orig_noMS", "- row attention": "Orig_noRow",
+             "- ordinal loss (CE instead)": "Orig_noOrd", "- input contrast standardization": "Orig_v3"}
 
 
 def convnext_hparams() -> dict:
-    """Özgün model için başlangıç hiperparametreleri: aynı omurganın (ConvNeXt-Tiny) Optuna'daki en iyisi."""
+    """Starting hyperparameters for the original model: the Optuna best of the same backbone (ConvNeXt-Tiny)."""
     import json
     return json.load(open(C.OUTPUT_DIR / "optuna" / "ConvNeXtTiny" / "search_summary.json"))["best_params"]
 
 
 def original_hparams() -> dict:
-    """Özgün model için Optuna'nın bulduğu en iyi hiperparametreler (ordinal_sigma/lambda dahil)."""
+    """The best hyperparameters Optuna found for the original model (incl. ordinal_sigma/lambda)."""
     import json
     return json.load(open(C.OUTPUT_DIR / "optuna" / "Original" / "search_summary.json"))["best_params"]
 
 
 def train_variant(variant: str, seed: int = C.SEED, hp: dict | None = None, tuned: bool = False, **kw) -> dict:
-    """tuned=False: tasarım günlüğü (ConvNeXt'in hiperparametreleri). tuned=True: özgün modelin Optuna sonucu,
-    koşu adı `<variant>__opt`."""
+    """tuned=False: design log (ConvNeXt's hyperparameters). tuned=True: the original model's Optuna result,
+    run name `<variant>__opt`."""
     from .train import train_model
     spec = VARIANTS[variant]
     if hp is None:
@@ -162,9 +162,9 @@ def train_variant(variant: str, seed: int = C.SEED, hp: dict | None = None, tune
                        model_kwargs=spec["model"], **hp, **kw)
 
 
-# --------------------------------------------------------------------------- mimari özeti (diyagram için)
+# --------------------------------------------------------------------------- architecture summary (for the diagram)
 def architecture_summary(model: nn.Module, input_size: int = 224) -> pd.DataFrame:
-    """Üst düzey bloklar için katman türü, çıktı boyutu ve parametre sayısı (mimari şema tablosu)."""
+    """Layer type, output size and parameter count for the top-level blocks (architecture diagram table)."""
     rows, hooks = [], []
 
     def shape_of(o):

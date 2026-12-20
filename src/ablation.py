@@ -1,7 +1,7 @@
-"""Özgün model ablasyonları: her bileşen tek tek çıkarılır, 3 seed, McNemar testi.
+"""Original-model ablations: each component is removed one at a time, 3 seeds, McNemar test.
 
-Tüm varyantlar özgün modelin Optuna'dan çıkan hiperparametreleriyle (tuned) eğitilir; böylece fark yalnızca
-çıkarılan bileşenden gelir. Bu modül yalnızca VALIDATION verisini kullanır (test final aşamasında aynı fonksiyonlarla).
+All variants are trained with the original model's Optuna hyperparameters (tuned), so any difference comes only from
+the removed component. This module uses ONLY VALIDATION data (the test set is evaluated in the final stage with the same functions).
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def run_ablations(seeds=C.SEEDS, variants=None):
 
 
 def mcnemar(correct_a: np.ndarray, correct_b: np.ndarray) -> dict:
-    """Eşleşmiş doğru/yanlış dizileri için kesin (exact) McNemar testi. b: A doğru-B yanlış, c: A yanlış-B doğru."""
+    """Exact McNemar test for paired correct/wrong arrays. b: A correct-B wrong, c: A wrong-B correct."""
     b = int(np.sum(correct_a & ~correct_b)); c = int(np.sum(~correct_a & correct_b))
     p = 1.0 if b + c == 0 else binomtest(b, b + c, 0.5).pvalue
     return {"a_only_correct": b, "b_only_correct": c, "p_value": p}
@@ -51,26 +51,26 @@ def summarize(seeds=C.SEEDS, reference: str = "Orig_full__opt") -> pd.DataFrame:
     df["delta_f1_vs_full"] = df.val_macro_f1_mean - df.loc[df.run == reference, "val_macro_f1_mean"].iloc[0]
     df.to_csv(C.OUTPUT_DIR / "ablation_summary.csv", index=False)
 
-    # McNemar (proje kuralı): tam model ile EN ÇOK katkı veren bileşenin çıkarıldığı sürüm, yani doğrulama
-    # macro F1'i tam modele göre en çok düşen ablasyon; seed başına
+    # McNemar (project rule): the full model vs the version without the MOST contributing component, i.e. the ablation
+    # whose validation macro F1 drops most relative to the full model; per seed
     abl = df[df.run != reference].sort_values("delta_f1_vs_full", ascending=True)
     best = abl.run.iloc[0]
     tests = {s: mcnemar(_correct(reference, s), _correct(best, s)) for s in seeds
              if (C.OUTPUT_DIR / "runs" / best / f"seed{s}" / "val_probs.npy").exists()}
     save_json({"reference": reference, "most_contributing_component_removed": best, "split": "val",
-               "note": "seed başına ayrı test; seed'ler arası bağımsız değildir, p-değerleri birleştirilmez",
+               "note": "a separate test per seed; seeds are not independent, so p-values are not combined",
                "per_seed": tests}, C.OUTPUT_DIR / "ablation_mcnemar.json")
     return df
 
 
 def run_control(seeds=C.SEEDS):
-    """Kontrol: özgün bileşenleri olmayan ConvNeXt-Tiny, özgün modelin Optuna hiperparametreleriyle."""
+    """Control: ConvNeXt-Tiny without the original components, with the original model's Optuna hyperparameters."""
     for seed in seeds:
         train_variant("Orig_base", seed=seed, tuned=True)
 
 
 def control_summary(seeds=C.SEEDS, reference: str = "Orig_full__opt", control: str = "Orig_base__opt") -> pd.DataFrame:
-    """Tam model ve kontrol (ve tüm ablasyonlar) için seed başına McNemar + kontrolün 3 seed ortalaması."""
+    """Per-seed McNemar for the full model and the control (and all ablations) + the control's 3-seed mean."""
     r = pd.read_csv(C.OUTPUT_DIR / "results.csv")
     cols = ["val_macro_f1", "val_qwk", "val_mae_grade", "val_distant_error_rate", "val_accuracy"]
     s = r[(r.model_name == control) & r.seed.isin(seeds)]

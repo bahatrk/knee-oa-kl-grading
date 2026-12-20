@@ -1,4 +1,4 @@
-"""Dağıtım paketi: en iyi (özgün) model + meta + SHA256. `deploy/` klasörü predict.py ile birlikte teslim edilir."""
+"""Deployment package: the best (original) model + meta + SHA256. The `deploy/` folder is delivered with predict.py."""
 from __future__ import annotations
 
 import shutil
@@ -16,21 +16,21 @@ def export(name: str = "Orig_full__opt", seed: int = C.SEED) -> dict:
     shutil.copy(src / "model.pt", DEPLOY / "model.pt")
     meta = load_json(src / "meta.json")
     cal = None
-    try:  # sıcaklık: yalnızca doğrulamadan (isteğe bağlı kullanım)
+    try:  # temperature: from validation only (optional use)
         import numpy as np
         from .final_eval import fit_temperature, _val
         vp, vy = _val(name, seed); cal = fit_temperature(vp, vy)
     except Exception:
         pass
     meta.update({"run_name": name, "seed": seed, "temperature_val": cal, "sha256_model": _sha256(DEPLOY / "model.pt"),
-                 "note": "Girdi: 224x224 gri/RGB diz kapsülü görüntü; çıktı: KL0-KL4 olasılıkları. Araştırma amaçlıdır, klinik karar aracı değildir."})
+                 "note": "Input: 224x224 grey/RGB knee joint image; output: KL0-KL4 probabilities. For research only, not a clinical decision tool."})
     save_json(meta, DEPLOY / "meta.json")
     return meta
 
 
 def export_fp16() -> dict:
-    """GitHub 100 MB dosya sınırı için ağırlıkları float16 olarak da saklar (model.pt 108 MB). Yüklerken float32'ye çevrilir.
-    Doğrulama setinde float32 ile float16 tahminleri karşılaştırılır; sonuç meta.json içine yazılır."""
+    """Also stores the weights as float16 for GitHub's 100 MB file limit (model.pt is 108 MB). Converted back to float32 on load.
+    float32 and float16 predictions are compared on the validation set; the result is written to meta.json."""
     import numpy as np
     import torch
     from .data import make_loaders

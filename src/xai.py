@@ -1,10 +1,10 @@
-"""Aşama 9b: Açıklanabilirlik. Grad-CAM + Integrated Gradients (iki yöntem), DeiT için dikkat yayılımı (rollout).
+"""Stage 9b: explainability. Grad-CAM + Integrated Gradients (two methods), attention rollout for DeiT.
 
-Seçimler test kümesinde yeniden yapılır ama sabit seed ile: 20 doğru sınıflandırılmış (sınıf başına 4) ve
-12 yanlış sınıflandırılmış (özgün model hatası; önce uzak hatalar) örnek açıklanır.
-Doğrulama testleri: (1) parametre rastgeleleştirme (kademeli, çıktıdan girdiye), (2) silme eğrisi (deletion; gerçek sınıfla), (3) kenar bandı atıf payı.
-Baseline ve silme dolgusu: görüntünün bulanıklaştırılmış hali (özgün model görüntü başına standardizasyon
-yaptığından sıfır/ölçekli baseline anlamsızdır: f(a·x) = f(x)).
+Samples are re-selected on the test set but with a fixed seed: 20 correctly classified (4 per class) and
+12 misclassified (errors of the original model; distant errors first) samples are explained.
+Sanity checks: (1) parameter randomization (cumulative, output to input), (2) deletion curve (with the true class), (3) border-band attribution share.
+Baseline and deletion fill: a blurred copy of the image (the original model standardizes each image,
+so a zero/scaled baseline is meaningless: f(a·x) = f(x)).
 """
 from __future__ import annotations
 
@@ -33,14 +33,14 @@ ORIG, DEIT = "Orig_full__opt", "DeiTSmall__opt"
 SIZE = 224
 
 
-# ----------------------------------------------------------------------------- veri
+# ----------------------------------------------------------------------------- data
 def test_dataset(meta) -> KneeDataset:
     df = read_split("test")
     return KneeDataset(df, get_dataset_root(), build_transforms(False, tuple(meta["mean"]), tuple(meta["std"]), False))
 
 
 def to_gray(x, meta):
-    """Normalize edilmiş tensörden gösterim için [0,1] gri görüntü."""
+    """Greyscale [0,1] image for display from a normalized tensor."""
     m = torch.tensor(meta["mean"], device=x.device).view(1, 3, 1, 1); s = torch.tensor(meta["std"], device=x.device).view(1, 3, 1, 1)
     return (x * s + m).clamp(0, 1)[0].mean(0).cpu().numpy()
 
@@ -49,7 +49,7 @@ def blur_baseline(x):
     return TF.gaussian_blur(x, kernel_size=31, sigma=10.0)
 
 
-# ----------------------------------------------------------------------------- yöntemler
+# ----------------------------------------------------------------------------- methods
 def _layer_and_reshape(model, key):
     if key == "original":
         return list(dict(model.backbone.named_children()).values())[-1], None
@@ -64,7 +64,7 @@ def _layer_and_reshape(model, key):
 def gradcam(model, x, cls, key):
     layer, rs = _layer_and_reshape(model, key)
     store = {}
-    def fwd(m, i, o):  # None döndürmeli; aksi halde çıktı değiştirilir
+    def fwd(m, i, o):  # must return None; otherwise the output is replaced
         store["a"] = o
         o.register_hook(lambda g: store.__setitem__("g", g))
 
@@ -97,7 +97,7 @@ def integrated_gradients(model, x, cls, steps=32):
 
 
 def attention_rollout(model, x):
-    """DeiT: katmanlar boyunca dikkat matrislerinin (kalıntı bağlantılı) çarpımı; [CLS] satırı -> yama haritası."""
+    """DeiT: product of the attention matrices across layers (with residual connections); [CLS] row -> patch map."""
     maps, hooks = [], []
     for blk in model.blocks:
         blk.attn.fused_attn = False
@@ -118,9 +118,9 @@ def attention_rollout(model, x):
     return (m / (m.max() + 1e-8))
 
 
-# ----------------------------------------------------------------------------- doğrulama testleri
+# ----------------------------------------------------------------------------- sanity checks
 def deletion_curve(model, x, cls, rank_map, fracs):
-    """Haritaya göre en önemli piksellerden başlayarak bulanık değerle değiştir; tahmin edilen sınıfın olasılığı."""
+    """Replace pixels with the blurred value, starting from the most important ones on the map; probability of the given class."""
     base = blur_baseline(x)
     order = torch.argsort(rank_map.flatten(), descending=True)
     xs = []
@@ -145,7 +145,7 @@ def _reinit(module):
 def _stages(model, key):
     if key == "original":
         bb = list(dict(model.backbone.named_children()).items())
-        grp = [("head", [model.head]), ("norm+satır dikkati", [model.norms] + ([model.row_attn] if model.row_attn is not None else []))]
+        grp = [("head", [model.head]), ("norm+row attention", [model.norms] + ([model.row_attn] if model.row_attn is not None else []))]
         for nm, md in reversed(bb):
             grp.append((nm, [md]))
         return grp
@@ -153,7 +153,7 @@ def _stages(model, key):
     grp = [("head", [model.head, model.norm] + ([model.fc_norm] if hasattr(model, "fc_norm") else []))]
     cuts = [(n - 3, n), (n - 6, n - 3), (n - 9, n - 6), (0, n - 9)]
     for lo, hi in cuts:
-        grp.append((f"bloklar {lo}-{hi - 1}", list(model.blocks[lo:hi])))
+        grp.append((f"blocks {lo}-{hi - 1}", list(model.blocks[lo:hi])))
     grp.append(("patch_embed", [model.patch_embed]))
     return grp
 
@@ -161,7 +161,7 @@ def _stages(model, key):
 def randomization_test(model, key, xs, cls, device):
     ref = gradcam(model, xs, cls, key).cpu().numpy().reshape(len(xs), -1)
     m2 = copy.deepcopy(model)
-    rows = [{"stage": "orijinal", "spearman_mean": 1.0, "spearman_std": 0.0}]
+    rows = [{"stage": "trained", "spearman_mean": 1.0, "spearman_std": 0.0}]
     for nm, mods in _stages(m2, key):
         for md in mods:
             _reinit(md)
@@ -169,11 +169,11 @@ def randomization_test(model, key, xs, cls, device):
         cam = gradcam(m2, xs, cls, key).cpu().numpy().reshape(len(xs), -1)
         r = [spearmanr(ref[i], cam[i]).correlation for i in range(len(xs))]
         r = np.nan_to_num(r)
-        rows.append({"stage": f"+ {nm} rastgele", "spearman_mean": float(np.mean(r)), "spearman_std": float(np.std(r))})
+        rows.append({"stage": f"+ {nm} random", "spearman_mean": float(np.mean(r)), "spearman_std": float(np.std(r))})
     return pd.DataFrame(rows)
 
 
-# ----------------------------------------------------------------------------- yardımcı
+# ----------------------------------------------------------------------------- helpers
 def map_stats(m):
     m = m.detach().cpu().numpy(); m = m / (m.sum() + 1e-8)
     yy, xx = np.indices(m.shape)
@@ -199,7 +199,7 @@ def pick_samples(seed=C.SEED, n_per_class=4, n_err=12):
     return good, sel
 
 
-# ----------------------------------------------------------------------------- çizim
+# ----------------------------------------------------------------------------- plotting
 def overlay(ax, g, m, title=None):
     ax.imshow(g, cmap="gray", vmin=0, vmax=1)
     if m is not None:
@@ -209,62 +209,62 @@ def overlay(ax, g, m, title=None):
 
 
 def grid_figure(items, name, caption):
-    cols = ["Görüntü", "Özgün: Grad-CAM", "Özgün: IG", "DeiT: Grad-CAM", "DeiT: rollout", "DeiT: IG"]
+    cols = ["Image", "Original: Grad-CAM", "Original: IG", "DeiT: Grad-CAM", "DeiT: rollout", "DeiT: IG"]
     fig, axes = plt.subplots(len(items), 6, figsize=(8.6, 1.45 * len(items)), squeeze=False)
     for r, it in enumerate(items):
         ms = [None, it["o_cam"], it["o_ig"], it["d_cam"], it["d_roll"], it["d_ig"]]
         for c in range(6):
             overlay(axes[r, c], it["gray"], ms[c], cols[c] if r == 0 else None)
-        axes[r, 0].text(-0.05, 0.5, f"#{it['idx']}\nGT KL{it['y']}\nÖ:KL{it['po']} D:KL{it['pd']}", transform=axes[r, 0].transAxes,
+        axes[r, 0].text(-0.05, 0.5, f"#{it['idx']}\nGT KL{it['y']}\nOrig:KL{it['po']} DeiT:KL{it['pd']}", transform=axes[r, 0].transAxes,
                         ha="right", va="center", fontsize=6)
     fig.tight_layout(w_pad=0.1, h_pad=0.3)
     S.save_fig(fig, C.FIG_DIR / f"{name}.png")
     return name, caption
 
 
-# ----------------------------------------------------------------------------- ana akış
-BORDER_W = 12                                       # kenar bandı genişliği (piksel)
-BORDER_AREA = 1 - ((SIZE - 2 * BORDER_W) / SIZE) ** 2   # bandın görüntü alanındaki payı (~%20)
+# ----------------------------------------------------------------------------- main flow
+BORDER_W = 12                                       # border band width (pixels)
+BORDER_AREA = 1 - ((SIZE - 2 * BORDER_W) / SIZE) ** 2   # share of the image area in the band (~20%)
 
 
 def border_mass(m):
-    """Haritadaki toplam atfın dış kenar bandına düşen payı (düzgün dağılımda BORDER_AREA)."""
+    """Share of the map's total attribution that falls in the outer border band (BORDER_AREA for a uniform map)."""
     m = np.clip(m.detach().cpu().numpy().astype(float), 0, None); m = m / (m.sum() + 1e-8)
     return float(1 - m[BORDER_W:-BORDER_W, BORDER_W:-BORDER_W].sum())
 
 
 def deletion_and_border(mo, md, ds_o, ds_d, y, device, seed=C.SEED, n_per_class=12, caps=None):
-    """Silme eğrisi GERÇEK sınıfla (proje belgesi: doğru sınıfın olasılığındaki düşüş): hem haritalar gerçek sınıf
-    için üretilir hem de ölçülen olasılık gerçek sınıfındır. Dengeli n_per_class/sınıf. Ayrıca kenar-bandı payı."""
+    """Deletion curve with the TRUE class (project brief: drop in the probability of the correct class): the maps are made
+    for the true class and the measured probability is the true class's. Balanced, n_per_class per class. Also the border-band share."""
     caps = {} if caps is None else caps
     rng = np.random.default_rng(seed)
     cur = np.concatenate([rng.choice(np.where(y == k)[0], n_per_class, replace=False) for k in range(C.NUM_CLASSES)])
     fracs = [0, .05, .1, .2, .3, .4, .5, .6, .8, 1.0]
-    names = ("Özgün Grad-CAM", "Özgün IG", "Özgün rastgele", "DeiT Grad-CAM", "DeiT rollout", "DeiT IG", "DeiT rastgele")
+    names = ("Original Grad-CAM", "Original IG", "Original random", "DeiT Grad-CAM", "DeiT rollout", "DeiT IG", "DeiT random")
     res = {k: [] for k in names}; border = []
     for i in cur:
         c = int(y[i]); ct = torch.tensor([c], device=device)
         xo = ds_o[i][0][None].to(device); xd = ds_d[i][0][None].to(device)
         rr = torch.rand(SIZE, SIZE, device=device)
-        maps = {"Özgün Grad-CAM": (mo, xo, gradcam(mo, xo, ct, "original")[0]), "Özgün IG": (mo, xo, integrated_gradients(mo, xo, c)[0]),
-                "Özgün rastgele": (mo, xo, rr), "DeiT Grad-CAM": (md, xd, gradcam(md, xd, ct, "vit")[0]),
+        maps = {"Original Grad-CAM": (mo, xo, gradcam(mo, xo, ct, "original")[0]), "Original IG": (mo, xo, integrated_gradients(mo, xo, c)[0]),
+                "Original random": (mo, xo, rr), "DeiT Grad-CAM": (md, xd, gradcam(md, xd, ct, "vit")[0]),
                 "DeiT rollout": (md, xd, attention_rollout(md, xd)[0]), "DeiT IG": (md, xd, integrated_gradients(md, xd, c)[0]),
-                "DeiT rastgele": (md, xd, rr)}
+                "DeiT random": (md, xd, rr)}
         for k, (mod, x, m) in maps.items():
             res[k].append(deletion_curve(mod, x, c, m, fracs))
             border.append({"idx": int(i), "true": c, "method": k, "border_mass": border_mass(m)})
     summ = []
     fig, axes = plt.subplots(1, 2, figsize=(9, 3.6), sharey=True)
-    for ax, mdl in zip(axes, ("Özgün", "DeiT")):
+    for ax, mdl in zip(axes, ("Original", "DeiT")):
         for k, v in res.items():
             if not k.startswith(mdl): continue
             v = np.array(v); mu = v.mean(0); auc = float(_trapz(mu, fracs))
-            summ.append({"yöntem": k, "deletion_AUC_düşük_iyi": auc, "p_gercek_sinif_baslangic": float(mu[0]), "n_görüntü": len(v)})
-            ax.plot(np.array(fracs) * 100, mu, label=f"{k} (AUC {auc:.3f})", ls=":" if "rastgele" in k else "-")
-        ax.set_xlabel("Silinen piksel oranı (%)"); ax.set_title(mdl, fontsize=9); ax.legend(fontsize=7)
-    axes[0].set_ylabel("Gerçek sınıfın olasılığı")
-    fig.tight_layout(); S.save_fig(fig, C.FIG_DIR / "fig10_silme_egrisi.png")
-    caps["fig10_silme_egrisi"] = "Şekil 10. Silme eğrileri (60 dengeli test görüntüsü): önemli pikseller önce bulanıklaştırılır; hızlı düşüş = açıklama modelin kullandığı bölgeyi yakalıyor."
+            summ.append({"method": k, "deletion_AUC_lower_better": auc, "p_true_class_start": float(mu[0]), "n_images": len(v)})
+            ax.plot(np.array(fracs) * 100, mu, label=f"{k} (AUC {auc:.3f})", ls=":" if "random" in k else "-")
+        ax.set_xlabel("Fraction of pixels deleted (%)"); ax.set_title(mdl, fontsize=9); ax.legend(fontsize=7)
+    axes[0].set_ylabel("Probability of the true class")
+    fig.tight_layout(); S.save_fig(fig, C.FIG_DIR / "fig10_deletion_curve.png")
+    caps["fig10_deletion_curve"] = "Figure 10. Deletion curves (60 balanced test images): the most important pixels are blurred first; a fast drop means the explanation captures the region the model uses."
     pd.DataFrame(summ).to_csv(XAI / "deletion_auc.csv", index=False)
     pd.DataFrame({k: np.array(v).mean(0) for k, v in res.items()}, index=fracs).to_csv(XAI / "deletion_curves.csv")
     bd = pd.DataFrame(border); bd.to_csv(XAI / "border_mass.csv", index=False)
@@ -275,7 +275,7 @@ def deletion_and_border(mo, md, ds_o, ds_d, y, device, seed=C.SEED, n_per_class=
 
 
 def run_deletion(device=None, seed=C.SEED, n_curve_per_class=12):
-    """Yalnızca silme eğrisi + kenar bandı (rastgeleleştirme ve örnek ızgaraları yeniden üretilmez; ~5-10 dk)."""
+    """Only the deletion curve + border band (randomization and sample grids are not regenerated; ~5-10 min)."""
     S.apply_style(); XAI.mkdir(parents=True, exist_ok=True)
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     mo, meta_o = load_model(ORIG, seed, device); md, meta_d = load_model(DEIT, seed, device)
@@ -307,38 +307,38 @@ def run(device=None, seed=C.SEED, n_curve_per_class=12):
         return it
 
     items_g, items_b, rows = [], [], []
-    for group, lst, store in (("doğru", good, items_g), ("yanlış (özgün)", bad, items_b)):
+    for group, lst, store in (("correct", good, items_g), ("wrong (original)", bad, items_b)):
         for i in lst:
             it = explain(i); store.append(it)
-            for mdl, key in (("Özgün", "o_cam"), ("DeiT", "d_cam"), ("DeiT-rollout", "d_roll"), ("Özgün-IG", "o_ig"), ("DeiT-IG", "d_ig")):
+            for mdl, key in (("Original", "o_cam"), ("DeiT", "d_cam"), ("DeiT-rollout", "d_roll"), ("Original-IG", "o_ig"), ("DeiT-IG", "d_ig")):
                 rows.append({"group": group, "idx": it["idx"], "true": it["y"], "pred_orig": it["po"], "pred_deit": it["pd"],
                              "map": mdl, "conf_orig": float(po[i].max()), "conf_deit": float(pdp[i].max()),
                              **map_stats(torch.tensor(it[key]))})
     pd.DataFrame(rows).to_csv(XAI / "xai_samples_stats.csv", index=False)
     caps = {}
-    for nm, items, cap in (("fig08_xai_dogru_a", items_g[:10], "Şekil 8a. Doğru sınıflandırılan örneklerde Grad-CAM, rollout ve Integrated Gradients (1/2)."),
-                           ("fig08_xai_dogru_b", items_g[10:], "Şekil 8b. Doğru sınıflandırılan örneklerde açıklamalar (2/2)."),
-                           ("fig09_xai_hatali_a", items_b[:6], "Şekil 9a. Özgün modelin yanlış sınıflandırdığı örneklerde açıklamalar (uzak hatalar öncelikli)."),
-                           ("fig09_xai_hatali_b", items_b[6:], "Şekil 9b. Yanlış sınıflandırılan örnekler (devam).")):
+    for nm, items, cap in (("fig08_xai_correct_a", items_g[:10], "Figure 8a. Grad-CAM, rollout and Integrated Gradients on correctly classified samples (1/2)."),
+                           ("fig08_xai_correct_b", items_g[10:], "Figure 8b. Explanations on correctly classified samples (2/2)."),
+                           ("fig09_xai_errors_a", items_b[:6], "Figure 9a. Explanations on samples misclassified by the original model (distant errors first)."),
+                           ("fig09_xai_errors_b", items_b[6:], "Figure 9b. Misclassified samples (continued).")):
         if items:
             k, v = grid_figure(items, nm, cap); caps[k] = v
 
     cur = deletion_and_border(mo, md, ds_o, ds_d, y, device, seed, n_curve_per_class, caps)
 
-    # rastgeleleştirme testi (her model için 20 görüntü; tahmin edilen sınıf)
+    # randomization test (20 images per model; predicted class)
     sub = cur[::3][:20]
     out = {}
     fig, ax = plt.subplots(figsize=(6.5, 3.4))
-    for mdl, mod, ds, p, key, dev_meta in (("Özgün", mo, ds_o, po, "original", meta_o), ("DeiT", md, ds_d, pdp, "vit", meta_d)):
+    for mdl, mod, ds, p, key, dev_meta in (("Original", mo, ds_o, po, "original", meta_o), ("DeiT", md, ds_d, pdp, "vit", meta_d)):
         xs = torch.stack([ds[i][0] for i in sub]).to(device); cl = torch.tensor([int(p[i].argmax()) for i in sub], device=device)
         t = randomization_test(mod, key, xs, cl, device); t.insert(0, "model", mdl); out[mdl] = t
         ax.errorbar(range(len(t)), t.spearman_mean, yerr=t.spearman_std, marker="o", ms=4, capsize=2, label=mdl)
-    ax.set_xticks(range(len(out["Özgün"])), ["orijinal"] + [f"{i}" for i in range(1, len(out["Özgün"]))], fontsize=8)
-    ax.set_xlabel("Kademeli rastgeleleştirilen katman grubu sayısı (çıktıdan girdiye)"); ax.set_ylabel("Spearman benzerliği (Grad-CAM)")
-    ax.legend(fontsize=8); fig.tight_layout(); S.save_fig(fig, C.FIG_DIR / "fig11_rastgelelestirme.png")
-    caps["fig11_rastgelelestirme"] = "Şekil 11. Parametre rastgeleleştirme testi: ağırlıklar çıktıdan girdiye doğru sıfırlanınca harita eski haritaya benzemiyorsa açıklama modele duyarlıdır."
+    ax.set_xticks(range(len(out["Original"])), ["trained"] + [f"{i}" for i in range(1, len(out["Original"]))], fontsize=8)
+    ax.set_xlabel("Layer groups randomized cumulatively (output to input)"); ax.set_ylabel("Spearman similarity (Grad-CAM)")
+    ax.legend(fontsize=8); fig.tight_layout(); S.save_fig(fig, C.FIG_DIR / "fig11_randomization.png")
+    caps["fig11_randomization"] = "Figure 11. Parameter randomization test: if the map no longer resembles the original map once weights are reset from output to input, the explanation is sensitive to the model."
     pd.concat(out.values()).to_csv(XAI / "randomization_test.csv", index=False)
     cp = C.FIG_DIR / "captions.json"
     old = json.loads(cp.read_text(encoding="utf-8")) if cp.exists() else {}
     old.update(caps); cp.write_text(json.dumps(old, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"n_dogru": len(items_g), "n_hatali": len(items_b), "n_silme": len(cur)}
+    return {"n_correct": len(items_g), "n_wrong": len(items_b), "n_deletion": len(cur)}

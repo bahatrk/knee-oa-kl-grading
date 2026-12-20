@@ -1,8 +1,12 @@
 import pandas as pd, numpy as np, json
-U="/mnt/user-data/uploads/"; X="/home/claude/xai_v2/"
-m=pd.read_csv(U+"9025e821-main_table_test_raw.csv").set_index("run")
+# usage: python prep.py [outputs folder]   (default: ../outputs); writes data.json next to this script
+import sys
+from pathlib import Path
+O = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "outputs")
+X = str(O / "final") + "/"
+m=pd.read_csv(X+"main_table_test_raw.csv").set_index("run")
 lat=pd.read_csv(X+"cpu_latency.csv").set_index("run")
-res=pd.read_csv(U+"f3c765f7-results.csv")
+res=pd.read_csv(O/"results.csv"); res=res[~res.model_name.str.startswith("Hybrid")]   # member runs only (hybrid rows are sums)
 bt=pd.read_csv(X+"baseline_test.csv").iloc[0]
 order=[("SimpleCNN","SimpleCNN","CNN, scratch"),("MiniResNet","MiniResNet","CNN, scratch (residual)"),("ResNet50__opt","ResNet50*","CNN, transfer"),
 ("DenseNet121","DenseNet121","CNN, transfer"),("EfficientNetB0","EfficientNet-B0","CNN, transfer"),("MobileNetV3L","MobileNetV3-L","CNN, transfer"),
@@ -30,7 +34,7 @@ for x in raw:
     row.append("–" if x["size"] is None else (("**%.1f**" if x["size"]==bs else "%.1f")%x["size"]))
     row.append("–" if x["lat"] is None else (("**%.0f / %.0f**" if x["lat"]==bl else "%.0f / %.0f")%(x["lat"],x["p95"])))
     main.append(row)
-ab=pd.read_csv(U+"628af9f6-ablation_summary.csv").set_index("run")
+ab=pd.read_csv(O/"ablation_summary.csv").set_index("run")
 def f(run,k): return "%.3f±%.3f"%(m.loc[run,k+"_mean"],m.loc[run,k+"_std"])
 abl=[]
 for run,nm in [("Orig_full__opt","Full model"),("Orig_noMS__opt","− multi-scale pooling (B)"),("Orig_noRow__opt","− row attention (C)"),("Orig_noOrd__opt","− ordinal loss (D → CE)"),("Orig_v3__opt","− per-image standardization (A)"),("Orig_base__opt","Control (none of A–D)")]:
@@ -50,7 +54,7 @@ tt=[]
 for run,nm in [("HOG+LinearSVM","HOG+Linear SVM"),("SimpleCNN","SimpleCNN"),("MiniResNet","MiniResNet"),("ResNet50","ResNet50 (default)"),("DenseNet121","DenseNet121"),("EfficientNetB0","EfficientNet-B0"),("MobileNetV3L","MobileNetV3-L"),("Xception","Xception"),("InceptionV3","Inception-v3"),("ConvNeXtTiny","ConvNeXt-T (default)"),("DeiTSmall","DeiT-S (default)"),("ResNet50__opt","ResNet50 (tuned)"),("ConvNeXtTiny__opt","ConvNeXt-T (tuned)"),("DeiTSmall__opt","DeiT-S (tuned)"),("Orig_full__opt","KneeOrdinalNet (tuned)"),("Orig_base__opt","Control (tuned)")]:
     r=res[(res.model_name==run)&(res.seed==42)].iloc[0]; hh=json.loads(r.hyperparams)
     tt.append([nm,nz(r.epochs,"%d"),str(hh.get("best_epoch","–")),"%.1f"%(r.train_time_s/60),nz(r.val_macro_f1,"%.3f")])
-# kalibrasyon (3 seed ortalaması) ve eşli bootstrap özeti
+# calibration (3-seed mean) and paired bootstrap summary
 cb=pd.read_csv(X+"calibration.csv"); cal=[]
 for run,nm in [("DeiTSmall__opt","DeiT-Small"),("Orig_base__opt","Control"),("Orig_full__opt","Original"),
                ("Orig_noOrd__opt","Original, CE loss (noOrd)"),("hybrid_mean4","Hybrid")]:
@@ -66,8 +70,8 @@ for a,b,nm in [("Orig_full__opt","DeiTSmall__opt","Original vs DeiT-Small (best 
         row.append("%+.3f (%d/%d)"%(g.diff_A_minus_B.mean(),int(g.ci_excludes_0.sum()),len(g)))
     pair.append(row)
 
-# ---------------- yeni tablolar (proje belgesi: Tablo 2 biçimi, klinik bakış, güven aralıkları, ek tablolar) ----------------
-R=pd.read_csv("/home/claude/results_new.csv"); L=pd.read_csv(X+"cpu_latency.csv").set_index("run"); LB=pd.read_csv(X+"cpu_latency_extra.csv").set_index("run")
+# ---------------- tables (project brief: Table 2 format, clinical view, confidence intervals, appendix tables) ----------------
+R=pd.read_csv(O/"results.csv"); L=pd.read_csv(X+"cpu_latency.csv").set_index("run"); LB=pd.read_csv(X+"cpu_latency_extra.csv").set_index("run")
 def ms(run,col,fmt="%.3f"):
     g=R[R.model_name==run][col].astype(float); return (fmt%g.mean())+"±"+(fmt%g.std(ddof=1))
 def dlt(d): return "0.000" if abs(d)<0.0005 else ("%+.3f"%d).replace("-","−")
@@ -80,8 +84,8 @@ for exp,run,nm in [("Full model","Orig_full__opt","KneeOrdinalNet (A–D)"),("Ab
     d=mn(run,"val_macro_f1")-full_val
     abl2.append([exp,nm,"%.2f"%(mn(run,"param_count")/1e6),ms(run,"val_macro_f1"),ms(run,"val_balanced_accuracy"),(dlt(d) if exp!="Full model" else "–"),
                  ms(run,"test_macro_f1"),ms(run,"test_balanced_accuracy"),"%.1f"%LB.loc[run,"latency_ms_median"]])
-# hibrit ablasyonu: üyeler tek başına ve füzyon yöntemleri (doğrulama; gecikme ilk oturumda, hibrit = üyelerin toplamı)
-hs=pd.read_csv(U+"5f90692c-hybrid_val_summary.csv"); h4=hs[hs.n_members==4].set_index("method"); mean_val=h4.loc["mean","macro_f1_mean"]
+# hybrid ablation: members alone and fusion methods (validation; latency from the first session, hybrid = sum of the members)
+hs=pd.read_csv(O/"hybrid"/"hybrid_val_summary.csv"); h4=hs[hs.n_members==4].set_index("method"); mean_val=h4.loc["mean","macro_f1_mean"]
 members=[("Orig_full__opt","KneeOrdinalNet alone"),("DeiTSmall__opt","DeiT-Small alone"),("ConvNeXtTiny__opt","ConvNeXt-Tiny alone"),("ResNet50__opt","ResNet50 alone")]
 habl=[]
 for run,nm in members:
@@ -90,7 +94,7 @@ hp4=sum(mn(r,"param_count") for r,_ in members)/1e6; hl4=L.loc["hybrid_mean4","l
 for meth,nm in [("mean","4 members, equal-weight mean (selected)"),("weighted","4 members, weighted mean"),("stack","4 members, stacking (logistic)"),("mean_ord","4 members, mean + ordinal decision rule")]:
     r=h4.loc[meth]
     habl.append([nm,"%.2f"%hp4,"%.3f±%.3f"%(r.macro_f1_mean,r.macro_f1_std),"%.3f±%.3f"%(r.balanced_accuracy_mean,r.balanced_accuracy_std),(dlt(r.macro_f1_mean-mean_val) if meth!="mean" else "–"),"%.1f"%hl4])
-# klinik bakış: KL>=2 (kesin radyografik OA) eşiği, karışıklık matrislerinden; 3 seed ortalama±SD
+# clinical view: KL>=2 (definite radiographic OA) threshold, from the confusion matrices; 3-seed mean±SD
 def conf(run,seed): return np.load(X+"confusion_%s_seed%d.npy"%(run,seed))
 def binstats(run,seeds):
     out=[]
@@ -107,14 +111,14 @@ pcs=pd.read_csv(X+"per_class_test.csv"); sensspec=[]
 for run,nm in [("DeiTSmall__opt","DeiT-Small"),("Orig_base__opt","Control"),("Orig_full__opt","KneeOrdinalNet"),("hybrid_mean4","Hybrid")]:
     g=pcs[pcs.run==run].groupby("class")[["recall_sensitivity","specificity"]].mean()
     sensspec.append([nm]+["%.2f / %.2f"%(g.loc[k,"recall_sensitivity"],g.loc[k,"specificity"]) for k in ["KL0","KL1","KL2","KL3","KL4"]])
-# güven aralıkları (bootstrap, 1000 yeniden örnekleme, yüzdelik; test, seed 42)
+# confidence intervals (bootstrap, 1000 resamples, percentile; test, seed 42)
 bc=pd.read_csv(X+"bootstrap_ci.csv"); ci=[]
 for met,nm in [("accuracy","Accuracy"),("balanced_accuracy","Balanced accuracy"),("macro_f1","Macro F1"),("cohen_kappa","Cohen's kappa"),("qwk","QWK"),("mcc","MCC"),("mae_grade","MAE (grades)"),("distant_error_rate","Distant-error rate")]:
     row=[nm]
     for run in ("Orig_full__opt","hybrid_mean4","DeiTSmall__opt"):
         r=bc[(bc.run==run)&(bc.seed==42)&(bc.metric==met)].iloc[0]; row.append("%.3f [%.3f, %.3f]"%(r.value,r.ci_lo,r.ci_hi))
     ci.append(row)
-# ek: tüm ağlar için sınıf bazlı metrikler (3 seed ortalaması; tek seedli modellerde seed 42) ve ek metrikler
+# appendix: per-class metrics for all networks (3-seed mean; seed 42 for single-seed models) and extra metrics
 APX=[("SimpleCNN","SimpleCNN"),("MiniResNet","MiniResNet"),("ResNet50__opt","ResNet50*"),("DenseNet121","DenseNet121"),("EfficientNetB0","EfficientNet-B0"),
      ("MobileNetV3L","MobileNetV3-L"),("Xception","Xception"),("InceptionV3","Inception-v3"),("ConvNeXtTiny__opt","ConvNeXt-Tiny*"),("DeiTSmall__opt","DeiT-Small*"),
      ("Orig_base__opt","Control*"),("Orig_full__opt","KneeOrdinalNet*"),("hybrid_mean4","Hybrid*")]
@@ -128,7 +132,7 @@ tr_=pd.read_csv(X+"test_runs_all.csv"); runmap={r:r for r,_ in APX}
 extra=[]
 for run,nm in APX:
     g=tr_[tr_.run==run]; extra.append([nm,"%.3f"%g.weighted_f1.mean(),"%.3f"%g.qwk.mean(),"%.3f"%g.mae_grade.mean(),"%.3f"%g.adjacent_error_rate.mean(),"%.3f"%g.distant_error_rate.mean(),"%.3f"%g.pr_auc_macro.mean()])
-json.dump(dict(abl2=abl2,habl=habl,clin=clin,sensspec=sensspec,ci=ci,apx=apx,extra=extra,main=main,abl=abl,pc=pcrows,hp=hp,tt=tt,cal=cal,pair=pair,total_h=float(res.train_time_s.sum()/3600)),open("data.json","w"),indent=1,ensure_ascii=False)
+json.dump(dict(abl2=abl2,habl=habl,clin=clin,sensspec=sensspec,ci=ci,apx=apx,extra=extra,main=main,abl=abl,pc=pcrows,hp=hp,tt=tt,cal=cal,pair=pair,total_h=float(res.train_time_s.sum()/3600)),open(Path(__file__).with_name("data.json"),"w"),indent=1,ensure_ascii=False)
 print(res.train_time_s.sum()/3600)
 for r in main: print(r)
 for r in abl: print(r)

@@ -1,13 +1,13 @@
-"""Ortak eğitim protokolü — tüm modeller aynı döngüyü kullanır.
+"""Shared training protocol — every model uses the same loop.
 
-Protokol
-- Kayıp: varsayılan sınıf ağırlıklı çapraz entropi (+ label smoothing). Dengesizlik oranı 13 (>=3) olduğu
-  için dengeleme zorunludur; 'ce' / 'wce' / 'focal' / 'ce+sampler' seçenekleri validation'da karşılaştırılır.
-- Transfer learning: önce dondurulmuş gövde (yalnızca baş), sonra seçili katmanların ince ayarı.
-- Düzenlileştirme (>=2): dropout, weight decay (AdamW), label smoothing, augmentation, cosine LR.
-- Model seçimi ve erken durdurma: validation macro F1; en iyi doğrulama ağırlıkları geri yüklenir.
-- TEST KÜMESİ BURADA HİÇ YÜKLENMEZ.
-- Kaydetme: her (model, seed) koşusu bittiğinde Drive'a yazılır; yarım kalan koşu baştan başlar.
+Protocol
+- Loss: class-weighted cross entropy by default (+ label smoothing). The imbalance ratio is 13 (>=3), so
+  balancing is required; the options 'ce' / 'wce' / 'focal' / 'ce+sampler' are compared on validation.
+- Transfer learning: first a frozen backbone (head only), then fine-tuning of selected layers.
+- Regularization (>=2): dropout, weight decay (AdamW), label smoothing, augmentation, cosine LR.
+- Model selection and early stopping: validation macro F1; the best validation weights are restored.
+- THE TEST SET IS NEVER LOADED HERE.
+- Saving: each (model, seed) run is written to Drive when it finishes; an interrupted run starts over.
 """
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ def predict(model: nn.Module, loader, device, amp: bool = True):
 
 
 def measure_latency(model: nn.Module, device, n: int = 110, warmup: int = 10) -> dict:
-    """Batch=1; ilk 10 çalıştırma ölçüm dışı; medyan ve 95. yüzdelik (ms)."""
+    """Batch=1; the first 10 runs are not timed; median and 95th percentile (ms)."""
     model.eval()
     x = torch.randn(1, 3, INPUT_SIZE, INPUT_SIZE, device=device)
     times = []
@@ -106,15 +106,15 @@ def train_model(key: str, seed: int = C.SEED, loss: str | None = None, name: str
                 pretrained: bool = True, subset_fraction: float = 1.0, force: bool = False,
                 max_epochs_override: int | None = None, trial_mode: bool = False, epoch_callback=None,
                 model_kwargs: dict | None = None, **overrides) -> dict:
-    """Bir (model, seed) koşusu. Biten koşular atlanır (force=False)."""
+    """One (model, seed) run. Finished runs are skipped (force=False)."""
     cfg = {**DEFAULTS, **overrides}
     if loss:
         cfg["loss"] = loss
     name = name or key
     out = run_dir(name, seed)
-    if not trial_mode:  # trial_mode (Optuna denemesi): diske hiçbir şey yazılmaz
+    if not trial_mode:  # trial_mode (Optuna trial): nothing is written to disk
         if (out / "done.json").exists() and not force:
-            log.info("[%s | seed %d] zaten tamamlanmış, atlanıyor", name, seed)
+            log.info("[%s | seed %d] already finished, skipping", name, seed)
             return load_json(out / "done.json")
         out.mkdir(parents=True, exist_ok=True)
 
@@ -126,7 +126,7 @@ def train_model(key: str, seed: int = C.SEED, loss: str | None = None, name: str
 
     root = get_dataset_root()
     train_df = read_split("train", subset_fraction)
-    stats = train_mean_std(read_split("train"), root) if scratch else None  # yalnızca eğitim kümesi
+    stats = train_mean_std(read_split("train"), root) if scratch else None  # training set only
     mean, std = get_norm(key, model, stats)
     loaders = make_loaders(mean, std, cfg["batch_size"], cfg["num_workers"], subset_fraction=subset_fraction,
                            sampler="weighted" if cfg["loss"].endswith("+sampler") else None,
@@ -136,7 +136,7 @@ def train_model(key: str, seed: int = C.SEED, loss: str | None = None, name: str
     use_amp = device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
-    # aşamalar: (ad, epoch sayısı, lr, trainable aşaması)
+    # stages: (name, number of epochs, lr, trainable stage)
     n_ep = lambda e: min(e, max_epochs_override) if max_epochs_override else e  # noqa: E731
     stages = ([("scratch", n_ep(cfg["scratch_epochs"]), cfg["lr_scratch"], "all")] if scratch else
               [("head", n_ep(cfg["head_epochs"]), cfg["lr_head"], "head"),
@@ -144,7 +144,7 @@ def train_model(key: str, seed: int = C.SEED, loss: str | None = None, name: str
 
     history, best = [], {"f1": -1.0, "state": None, "epoch": -1, "logits": None}
     t_start, epoch_global, bad = time.perf_counter(), 0, 0
-    log.info("[%s | seed %d] başlıyor | loss=%s | cihaz=%s | eğitim=%d", name, seed, cfg["loss"], device,
+    log.info("[%s | seed %d] starting | loss=%s | device=%s | train=%d", name, seed, cfg["loss"], device,
              len(train_df))
     stop = False
     for stage_name, n_epochs, lr, trainable in stages:
@@ -188,16 +188,16 @@ def train_model(key: str, seed: int = C.SEED, loss: str | None = None, name: str
             if improved:
                 best.update(f1=vf1, epoch=epoch_global + 1, state=copy.deepcopy(model.state_dict()), logits=logits)
                 bad = 0
-            elif stage_name != "head":  # erken durdurma sayacı yalnızca ince ayar / sıfırdan aşamada
+            elif stage_name != "head":  # the early-stopping counter runs only in the fine-tune / scratch stage
                 bad += 1
             log.info("  [%s] ep %2d (%s) train_loss=%.3f train_acc=%.3f | val_loss=%.3f val_acc=%.3f "
                      "val_macroF1=%.4f%s", name, epoch_global + 1, stage_name, rec["train_loss"],
                      rec["train_acc"], vloss, rec["val_acc"], vf1, "  *" if improved else "")
             epoch_global += 1
-            if epoch_callback is not None:  # ör. Optuna budama: callback TrialPruned fırlatabilir
+            if epoch_callback is not None:  # e.g. Optuna pruning: the callback may raise TrialPruned
                 epoch_callback(epoch_global, vf1)
             if stage_name != "head" and bad >= cfg["patience"]:
-                log.info("  erken durdurma: %d epoch iyileşme yok", cfg["patience"])
+                log.info("  early stopping: no improvement for %d epochs", cfg["patience"])
                 stop = True
                 break
         if stop and stage_name != "head":
@@ -207,7 +207,7 @@ def train_model(key: str, seed: int = C.SEED, loss: str | None = None, name: str
         return {"val_macro_f1": float(best["f1"]), "best_epoch": best["epoch"], "epochs": epoch_global,
                 "train_time_s": train_time}
 
-    # en iyi doğrulama ağırlıklarını geri yükle ve kaydet
+    # restore and save the best validation weights
     model.load_state_dict(best["state"])
     probs = torch.softmax(best["logits"], 1).numpy()
     _, yv = predict(model, loaders["val"], device, use_amp)
@@ -235,12 +235,12 @@ def train_model(key: str, seed: int = C.SEED, loss: str | None = None, name: str
                                               "lr_scratch", "head_epochs", "ft_epochs", "patience",
                                               "unfreeze_frac", "ordinal_sigma", "ordinal_lambda")} | {"subset_fraction": subset_fraction,
                                                                    "best_epoch": best["epoch"]},
-           "notes": "Seçim val macro F1; test final aşamada"}
+           "notes": "selected by val macro F1; test in the final stage"}
     upsert_result(row, vm)
     done = {"name": name, "seed": seed, "best_epoch": best["epoch"], "epochs": epoch_global,
             "train_time_s": train_time, "val_metrics": vm, "device": str(device)}
     save_json(done, out / "done.json")
-    log.info("[%s | seed %d] bitti | en iyi ep %d | val macroF1=%.4f bAcc=%.4f QWK=%.4f | %.0f sn",
+    log.info("[%s | seed %d] done | best ep %d | val macroF1=%.4f bAcc=%.4f QWK=%.4f | %.0f s",
              name, seed, best["epoch"], vm["macro_f1"], vm["balanced_accuracy"], vm["qwk"], train_time)
     return done
 
@@ -250,26 +250,26 @@ BALANCE_OPTIONS = ["ce", "wce", "focal", "ce+sampler"]
 
 
 def get_chosen_loss() -> str:
-    """Dengeleme karşılaştırması yapıldıysa validation'da kazanan kayıp; yoksa 'wce'."""
+    """The loss that won on validation if the balancing comparison was run; otherwise 'wce'."""
     return load_json(BALANCE_FILE)["chosen_loss"] if BALANCE_FILE.exists() else "wce"
 
 
 def balancing_comparison(key: str = "EfficientNetB0", seed: int = C.SEED, **kw) -> dict:
-    """Sınıf dengesizliği (oran 13 >= 3) için dengeli/dengesiz karşılaştırması — YALNIZCA validation.
-    Kazanan (val macro F1) tüm modeller için ortak kayıp olarak kaydedilir."""
+    """Balanced vs unbalanced comparison for the class imbalance (ratio 13 >= 3) — VALIDATION ONLY.
+    The winner (val macro F1) is saved as the shared loss for all models."""
     rows = {}
     for loss in BALANCE_OPTIONS:
         d = train_model(key, seed, loss=loss, name=f"{key}__bal_{loss}", **kw)
         m = d["val_metrics"]
         rows[loss] = {"val_macro_f1": m["macro_f1"], "val_balanced_accuracy": m["balanced_accuracy"],
                       "val_accuracy": m["accuracy"], "val_qwk": m["qwk"]}
-    # Proje kuralı: oran >= 3 ise en az bir dengeleme yöntemi UYGULANIR; 'ce' yalnızca karşılaştırma referansıdır.
+    # Project rule: if the ratio is >= 3, at least one balancing method IS APPLIED; 'ce' is only a reference for the comparison.
     best = max((k for k in rows if k != "ce"), key=lambda k: rows[k]["val_macro_f1"])
-    out = {"model": key, "seed": seed, "criterion": "val macro F1 (yalnızca dengeleme yöntemleri arasında)",
+    out = {"model": key, "seed": seed, "criterion": "val macro F1 (among balancing methods only)",
            "results": rows, "chosen_loss": best,
            "unbalanced_better_than_chosen": rows["ce"]["val_macro_f1"] > rows[best]["val_macro_f1"]}
     save_json(out, BALANCE_FILE)
-    log.info("Dengeleme karşılaştırması: kazanan = %s | %s", best, {k: round(v["val_macro_f1"], 4)
+    log.info("Balancing comparison: winner = %s | %s", best, {k: round(v["val_macro_f1"], 4)
                                                                   for k, v in rows.items()})
     return out
 
@@ -280,7 +280,7 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=C.SEED)
     ap.add_argument("--loss", default=None, choices=[None, "ce", "wce", "focal", "ce+sampler"])
     ap.add_argument("--force", action="store_true")
-    ap.add_argument("--quick", action="store_true", help="Hızlı deneme: alt küme ve 1-2 epoch")
+    ap.add_argument("--quick", action="store_true", help="Quick trial: subset and 1-2 epochs")
     args = ap.parse_args(argv)
     C.ensure_dirs()
     save_json(env_info(), C.OUTPUT_DIR / "env" / "env_info_train.json")
