@@ -1,8 +1,8 @@
-"""Aşama 7a: en iyi 3 (Optuna ile ayarlı) model için seed 42 / 123 / 2026 tekrarları ve özet.
+"""Stage 7a: seed 42 / 123 / 2026 repeats and summary for the best 3 (Optuna-tuned) models.
 
-Veri bölmesi sabit (seed 42'de yapılmış resmi liste); yalnızca ağırlık başlatma, veri sırası ve augmentation
-rastgeleliği seed ile değişir. Özet YALNIZCA validation metriklerini kullanır.
-"En iyi mevcut model" kuralı (test görülmeden sabitlenir): 3 seed ortalama validation macro F1'i en yüksek model.
+The data split is fixed (the official list, made with seed 42); only weight initialization, data order and augmentation
+randomness change with the seed. The summary uses ONLY validation metrics.
+"Best existing model" rule (fixed before the test set is seen): the model with the highest 3-seed mean validation macro F1.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ METRICS = ["val_macro_f1", "val_balanced_accuracy", "val_accuracy", "val_qwk", "
 
 
 def run_seeds(keys: list[str], seeds=(123, 2026)) -> None:
-    for s in seeds:          # önce her seed turu, böylece kota biterse her modelin >= 2 seed'i olur
+    for s in seeds:          # one round per seed first, so every model has >= 2 seeds if the quota runs out
         for k in keys:
             retrain_best(k, seed=s)
 
@@ -29,7 +29,7 @@ def summarize(keys: list[str], seeds=tuple(C.SEEDS)) -> pd.DataFrame:
     for k in keys:
         sub = r[(r.model_name == f"{k}__opt") & r.seed.isin(seeds)]
         if len(sub) < len(seeds):
-            log.warning("%s: yalnızca %d/%d seed tamam", k, len(sub), len(seeds))
+            log.warning("%s: only %d/%d seeds done", k, len(sub), len(seeds))
         row = {"model": f"{k}__opt", "n_seeds": len(sub)}
         for m in METRICS:
             row[f"{m}_mean"], row[f"{m}_std"] = sub[m].mean(), sub[m].std()
@@ -40,7 +40,7 @@ def summarize(keys: list[str], seeds=tuple(C.SEEDS)) -> pd.DataFrame:
     complete = df[df.n_seeds == len(seeds)]
     pick = (complete if len(complete) else df).iloc[0]
     save_json({"best_existing_model": pick.model,
-               "rule": "3 seed ortalama validation macro F1'i en yüksek model (test kullanılmadı)",
+               "rule": "model with the highest 3-seed mean validation macro F1 (test set not used)",
                "val_macro_f1_mean": pick.val_macro_f1_mean, "val_macro_f1_std": pick.val_macro_f1_std,
                "ranking": df[["model", "val_macro_f1_mean", "val_macro_f1_std", "val_qwk_mean"]].to_dict("records")},
               C.OUTPUT_DIR / "best_existing_model.json")

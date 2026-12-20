@@ -1,16 +1,12 @@
-"""Rapor için İngilizce şekil seti (KNEE_LANG=en ile çalıştırılır; çıktı: outputs/figures_en).
+"""Report figure set (output: outputs/figures).
 
-Bu modül yalnızca kayıtlı tablolardan ve eğitilmiş modellerden şekil üretir; hiçbir model yeniden eğitilmez ve
-test kümesi hakkında yeni bir seçim yapılmaz.
-- denetim şekilleri (sınıf dağılımı, örnekler, yoğunluk) outputs/audit/*.csv'den
-- veri artırma (augmentation) öncesi/sonrası şeması
-- figures_final.run_all (Şekil 1-7)
+This module only draws figures from saved tables and trained models; no model is retrained and
+no new choice is made about the test set.
+- audit figures (class distribution, samples, intensity) from outputs/audit/*.csv
+- data augmentation before/after panel
+- figures_final.run_all (Figures 1-7)
 """
 from __future__ import annotations
-
-import os
-
-assert os.environ.get("KNEE_LANG", "").lower() == "en", "Önce os.environ['KNEE_LANG']='en' ayarlayın (import'lardan önce)."
 
 import numpy as np
 import pandas as pd
@@ -37,7 +33,7 @@ def audit_figures() -> list:
 
 
 def augmentation_figure(n_cols: int = 4, classes=(0, 2, 4), seed: int = C.SEED):
-    """Her satırda bir sınıftan bir eğitim görüntüsü: orijinal + eğitimde kullanılan veri artırmanın rastgele örnekleri."""
+    """One training image of one class per row: the original + random samples of the augmentation used in training."""
     import matplotlib.pyplot as plt
     import torch
     import torchvision.transforms as T
@@ -45,7 +41,7 @@ def augmentation_figure(n_cols: int = 4, classes=(0, 2, 4), seed: int = C.SEED):
     root = get_dataset_root()
     tr = pd.read_csv(C.SPLITS_DIR / "train.csv", dtype={"patient_id": str})
     aug = T.Compose([T.RandomHorizontalFlip(0.5), T.RandomAffine(degrees=7, translate=(0.05, 0.05), scale=(0.93, 1.07)),
-                     T.ColorJitter(brightness=0.2, contrast=0.2)])   # build_transforms(train=True) ile aynı, normalizasyonsuz
+                     T.ColorJitter(brightness=0.2, contrast=0.2)])   # same as build_transforms(train=True), without normalization
     fig, axes = plt.subplots(len(classes), n_cols + 1, figsize=(1.7 * (n_cols + 1), 1.8 * len(classes)))
     torch.manual_seed(seed)
     for r, k in enumerate(classes):
@@ -58,13 +54,13 @@ def augmentation_figure(n_cols: int = 4, classes=(0, 2, 4), seed: int = C.SEED):
             for sp in ax.spines.values():
                 sp.set_visible(False)
             if r == 0:
-                ax.set_title("Orijinal" if c == 0 else f"Artırılmış {c}", fontsize=8, color=S.INK_2)
+                ax.set_title("Original" if c == 0 else f"Augmented {c}", fontsize=8, color=S.INK_2)
             if c == 0:
                 ax.set_ylabel(f"KL{k}", fontsize=9, color=S.INK)
     fig.tight_layout(w_pad=0.2, h_pad=0.3)
-    # build_transforms ile tutarlılık kontrolü (parametreler değişirse uyarır)
+    # consistency check with build_transforms (warns if the parameters change)
     ref = build_transforms(True, (0.5,) * 3, (0.5,) * 3, True)
-    assert "RandomAffine" in str(ref), "build_transforms değişmiş; augmentation_figure güncellenmeli"
+    assert "RandomAffine" in str(ref), "build_transforms changed; update augmentation_figure"
     return str(S.save_fig(fig, C.FIG_DIR / "fig_augmentation.png"))
 
 

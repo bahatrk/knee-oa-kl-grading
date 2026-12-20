@@ -1,13 +1,13 @@
-"""Aşama 8: Nihai test değerlendirmesi (test kümesi TEK sefer, tüm seçimler dondurulduktan sonra).
+"""Stage 8: final test evaluation (test set used ONCE, after all selections are frozen).
 
-Akış
-  freeze()       seçimleri (en iyi mevcut model, hibrit, ablasyon hedefi, dengeleme) test görülmeden diske yazar.
-  predict_all()  her kayıtlı modelin test olasılıklarını bir kez hesaplayıp saklar (yeniden hesaplanmaz).
-                 manifest: model.pt SHA256 + zaman damgası (modellerin test öncesi dondurulduğunun kanıtı).
-  analyze()      yalnızca saklanan olasılıklarla: ana tablo, bootstrap GA (1000), kalibrasyon (ECE 15 kutu, Brier,
-                 sıcaklık ölçekleme - sıcaklık YALNIZCA doğrulamada), eşleştirilmiş bootstrap, McNemar,
-                 yinelenen görüntüler hariç duyarlılık analizi, sınıf başına raporlar, ROC/PR dizileri.
-  cpu_latency()  CPU, batch 1, 10 ısınma, >=100 ölçüm, medyan + p95.
+Flow
+  freeze()       writes the selections (best existing model, hybrid, ablation target, balancing) to disk before the test set is seen.
+  predict_all()  computes and stores the test probabilities of every saved model once (they are not recomputed).
+                 manifest: model.pt SHA256 + timestamp (proof that the models were frozen before testing).
+  analyze()      uses only the stored probabilities: main table, bootstrap CI (1000), calibration (ECE 15 bins, Brier,
+                 temperature scaling - temperature ONLY on validation), paired bootstrap, McNemar,
+                 sensitivity analysis without duplicate images, per-class reports, ROC/PR arrays.
+  cpu_latency()  CPU, batch 1, 10 warm-up runs, >=100 timed runs, median + p95.
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ OUT = C.OUTPUT_DIR / "final"
 K = C.NUM_CLASSES
 N_BOOT = 1000
 
-# Ana tablo: (görünen ad, koşu adı, seed'ler). Çok seed'li satırlarda ortalama ± std verilir.
+# Main table: (display name, run name, seeds). Rows with several seeds give the mean ± std.
 MAIN = [
     ("SimpleCNN", "SimpleCNN", [42]),
     ("MiniResNet", "MiniResNet", [42]),
@@ -53,7 +53,7 @@ MAIN = [
     ("Original (KneeOrdinalNet)*", "Orig_full__opt", list(C.SEEDS)),
 ]
 HYBRID_NAME = "Hybrid (mean of 4)"
-APPENDIX = [  # test'te değerlendirilen ek koşular (seçim için kullanılmaz)
+APPENDIX = [  # extra runs evaluated on test (not used for selection)
     ("ResNet50 (default hp)", "ResNet50", [42]), ("ConvNeXt-Tiny (default hp)", "ConvNeXtTiny", [42]),
     ("DeiT-Small (default hp)", "DeiTSmall", [42]),
     ("Ablation: - multiscale", "Orig_noMS__opt", list(C.SEEDS)), ("Ablation: - row attention", "Orig_noRow__opt", list(C.SEEDS)),
@@ -64,30 +64,30 @@ APPENDIX = [  # test'te değerlendirilen ek koşular (seçim için kullanılmaz)
 BOOT_METRICS = ["accuracy", "balanced_accuracy", "macro_f1", "cohen_kappa", "qwk", "mcc", "mae_grade", "distant_error_rate"]
 
 
-# --------------------------------------------------------------------------- dondurma
+# --------------------------------------------------------------------------- freezing
 def freeze() -> dict:
-    """Test öncesi seçimleri kaydeder; gerekli dosyalar yoksa durur."""
+    """Saves the pre-test selections; stops if required files are missing."""
     need = ["best_existing_model.json", "balancing_choice.json", "hybrid_choice.json", "ablation_mcnemar.json"]
     miss = [f for f in need if not (C.OUTPUT_DIR / f).exists()]
-    assert not miss, f"Eksik seçim dosyaları: {miss}"
+    assert not miss, f"Missing selection files: {miss}"
     OUT.mkdir(parents=True, exist_ok=True)
     mp = C.OUTPUT_DIR / "ablation_mcnemar.json"
-    if "most_contributing_component_removed" not in load_json(mp):  # eski sürümle üretilmiş dosya: doğrulamadan yeniden üret
+    if "most_contributing_component_removed" not in load_json(mp):  # file made by an older version: regenerate from validation
         from .ablation import summarize
         summarize()
-        log.info("ablation_mcnemar.json doğrulama verisiyle yeniden üretildi")
+        log.info("ablation_mcnemar.json regenerated from validation data")
     fz = {"frozen_at": datetime.now().isoformat(timespec="seconds"),
           "best_existing_model": load_json(C.OUTPUT_DIR / "best_existing_model.json")["best_existing_model"],
           "balancing": load_json(C.OUTPUT_DIR / "balancing_choice.json"),
           "hybrid": load_json(C.OUTPUT_DIR / "hybrid_choice.json"),
           "mcnemar_target": load_json(C.OUTPUT_DIR / "ablation_mcnemar.json")["most_contributing_component_removed"],
-          "note": "Bu seçimler test kümesi görülmeden yapıldı."}
-    if not (OUT / "frozen_selections.json").exists():  # ikinci çağrıda ezilmez
+          "note": "These selections were made before the test set was seen."}
+    if not (OUT / "frozen_selections.json").exists():  # not overwritten on a second call
         save_json(fz, OUT / "frozen_selections.json")
     return load_json(OUT / "frozen_selections.json")
 
 
-# --------------------------------------------------------------------------- tahminler
+# --------------------------------------------------------------------------- predictions
 def _sha256(p) -> str:
     h = hashlib.sha256()
     with open(p, "rb") as f:
@@ -134,10 +134,10 @@ def predict_all(include_appendix: bool = True, **kw):
     for label, name, seed in all_runs(include_appendix):
         t = time.perf_counter()
         predict_test(name, seed, **kw)
-        log.info("test olasılıkları: %s seed %d (%.0f sn)", name, seed, time.perf_counter() - t)
+        log.info("test probabilities: %s seed %d (%.0f s)", name, seed, time.perf_counter() - t)
 
 
-# --------------------------------------------------------------------------- hızlı metrikler (karışıklık matrisinden)
+# --------------------------------------------------------------------------- quick metrics (from the confusion matrix)
 def metrics_from_cm(cm: np.ndarray) -> dict:
     cm = cm.astype(np.float64)
     n = cm.sum(); row, col, tp = cm.sum(1), cm.sum(0), np.diag(cm)
@@ -174,7 +174,7 @@ def ci(series, lo=2.5, hi=97.5):
     return float(np.percentile(series, lo)), float(np.percentile(series, hi))
 
 
-# --------------------------------------------------------------------------- kalibrasyon
+# --------------------------------------------------------------------------- calibration
 def ece_score(probs, y, bins: int = 15) -> float:
     conf, pred = probs.max(1), probs.argmax(1)
     edges = np.linspace(0, 1, bins + 1)
@@ -198,14 +198,14 @@ def temper(probs, T):
 
 
 def fit_temperature(val_probs, val_y) -> float:
-    """Sıcaklık YALNIZCA doğrulama kümesinde (NLL en küçük)."""
+    """Temperature ONLY on the validation set (minimum NLL)."""
     def nll(logT):
         p = temper(val_probs, np.exp(logT))
         return -np.log(p[np.arange(len(val_y)), val_y] + 1e-12).mean()
     return float(np.exp(minimize_scalar(nll, bounds=(-3, 3), method="bounded").x))
 
 
-# --------------------------------------------------------------------------- yardımcılar
+# --------------------------------------------------------------------------- helpers
 def _val(name, seed):
     d = RUNS / name / f"seed{seed}"
     return np.load(d / "val_probs.npy"), np.load(d / "val_labels.npy")
@@ -225,7 +225,7 @@ def hybrid_probs(seed: int, split: str = "test", members=None):
 
 
 def dup_mask() -> np.ndarray:
-    """Test kümesinde, doğrulanmış yinelenen görüntü çiftlerine karışanlar hariç tutulur (True = tut)."""
+    """On the test set, images involved in verified duplicate pairs are excluded (True = keep)."""
     te = read_split("test")
     p = C.AUDIT_DIR / "confirmed_duplicates.csv"
     keep = np.ones(len(te), bool)
@@ -244,7 +244,7 @@ def dup_mask() -> np.ndarray:
     return ~te.relpath.isin(drop).values
 
 
-# --------------------------------------------------------------------------- analiz
+# --------------------------------------------------------------------------- analysis
 def analyze(include_appendix: bool = True) -> dict:
     fz = freeze()
     OUT.mkdir(parents=True, exist_ok=True)
@@ -286,7 +286,7 @@ def analyze(include_appendix: bool = True) -> dict:
             update_test_metrics(name, seed, {**m, "ece15": rows[-1]["ece15"], "brier": rows[-1]["brier"]})
         except KeyError:
             pass
-    for seed in C.SEEDS:  # hibrit: üyelerin olasılık ortalaması
+    for seed in C.SEEDS:  # hybrid: mean of the members' probabilities
         probs, y = hybrid_probs(seed, "test"); vp, vy = hybrid_probs(seed, "val")
         add(HYBRID_NAME, "hybrid_mean4", seed, probs, y, vp, vy)
         np.save(OUT / f"hybrid_test_probs_seed{seed}.npy", probs)
@@ -297,7 +297,7 @@ def analyze(include_appendix: bool = True) -> dict:
     pd.DataFrame(cal_rows).to_csv(OUT / "calibration.csv", index=False)
     pd.concat(pc_rows).to_csv(OUT / "per_class_test.csv", index=False)
 
-    # ana tablo: seed ortalaması ± std
+    # main table: seed mean ± std
     keys = ["accuracy", "balanced_accuracy", "macro_precision", "macro_recall", "macro_f1", "cohen_kappa", "mcc",
             "roc_auc_macro", "qwk", "mae_grade", "distant_error_rate", "ece15", "brier", "ece15_temp"]
     g = R.groupby(["model", "run"], sort=False)
@@ -305,7 +305,7 @@ def analyze(include_appendix: bool = True) -> dict:
     main["n_seeds"] = g.seed.nunique().values
     main.to_csv(OUT / "main_table_test_raw.csv", index=False)
 
-    # eşleştirilmiş bootstrap (aynı yeniden örnekleme indeksleri) ve McNemar
+    # paired bootstrap (same resampling indices) and McNemar
     best = fz["best_existing_model"]
     pairs = [("Orig_full__opt", best), ("Orig_full__opt", "ConvNeXtTiny__opt"), ("Orig_full__opt", "Orig_base__opt"),
              ("hybrid_mean4", "Orig_full__opt"), ("hybrid_mean4", best)]
@@ -332,15 +332,15 @@ def analyze(include_appendix: bool = True) -> dict:
         a, y = _test("Orig_full__opt", seed); b, _ = _test(tgt, seed)
         mc[seed] = mcnemar(a.argmax(1) == y, b.argmax(1) == y)
     save_json({"reference": "Orig_full__opt", "component_removed_version": tgt, "split": "test",
-               "chosen_on": "validation (en büyük macro F1 düşüşü)", "per_seed": mc}, OUT / "mcnemar_test.json")
+               "chosen_on": "validation (largest macro F1 drop)", "per_seed": mc}, OUT / "mcnemar_test.json")
     np.savez_compressed(OUT / "curves_seed42.npz", **{f"{k}__probs": v[0] for k, v in curves.items()},
                         **{f"{k}__y": v[1] for k, v in curves.items()})
-    log.info("analiz bitti: %s", OUT)
+    log.info("analysis finished: %s", OUT)
     return {"n_runs": len(R), "n_dups_excluded": int((~keep).sum())}
 
 
 def curve_arrays(probs, y):
-    """Sınıf başına bire-karşı ROC ve PR eğrileri + makro ortalama için ortak ızgara (şekil aşaması için)."""
+    """One-vs-rest ROC and PR curves per class + a common grid for the macro average (for the figure stage)."""
     out = {}
     for k in range(K):
         t = (y == k).astype(int)
@@ -349,9 +349,9 @@ def curve_arrays(probs, y):
     return out
 
 
-# --------------------------------------------------------------------------- CPU gecikme
+# --------------------------------------------------------------------------- CPU latency
 def cpu_latency(names=None, n: int = 110, warmup: int = 10) -> pd.DataFrame:
-    """CPU, batch 1: 10 ısınma, 100 ölçüm; medyan + p95. Hibrit = üyelerin toplamı (sıralı çalıştırma)."""
+    """CPU, batch 1: 10 warm-up runs, 100 timed runs; median + p95. Hybrid = sum of the members (run one after another)."""
     dev = torch.device("cpu")
     names = names or [(l, nm) for l, nm, _ in MAIN]
     rows = []
@@ -373,9 +373,9 @@ def cpu_latency(names=None, n: int = 110, warmup: int = 10) -> pd.DataFrame:
     return df
 
 
-# --------------------------------------------------------------------------- HOG+SVM (taban çizgisi) test özeti
+# --------------------------------------------------------------------------- HOG+SVM (baseline) test summary
 def baseline_summary() -> pd.DataFrame:
-    """HOG+SVM test metrikleri ve bootstrap GA. `python -m src.baseline --final-test` önce çalıştırılmış olmalı."""
+    """HOG+SVM test metrics and bootstrap CI. `python -m src.baseline --final-test` must have been run first."""
     from .metrics import softmax
     d = C.OUTPUT_DIR / "models" / "baseline_hog_svm"
     sc = np.load(d / "test_scores.npy"); y = read_split("test").label.values
@@ -390,7 +390,7 @@ def baseline_summary() -> pd.DataFrame:
     df = pd.DataFrame([row]); df.to_csv(OUT / "baseline_test.csv", index=False)
     return df
 
-# --------------------------------------------------------------------------- ek CPU gecikme (ablasyon + kontrol)
+# --------------------------------------------------------------------------- extra CPU latency (ablations + control)
 EXTRA_LAT = [("Original (full)", "Orig_full__opt"), ("ConvNeXt-Tiny*", "ConvNeXtTiny__opt"), ("DeiT-Small*", "DeiTSmall__opt"),
              ("Control: plain ConvNeXt, same hp", "Orig_base__opt"), ("Ablation: - multiscale", "Orig_noMS__opt"),
              ("Ablation: - row attention", "Orig_noRow__opt"), ("Ablation: - ordinal loss", "Orig_noOrd__opt"),
@@ -398,8 +398,8 @@ EXTRA_LAT = [("Original (full)", "Orig_full__opt"), ("ConvNeXt-Tiny*", "ConvNeXt
 
 
 def cpu_latency_extra(n: int = 210, warmup: int = 10, repeats: int = 3) -> pd.DataFrame:
-    """Ablasyon ve kontrol için CPU gecikmesi (batch 1). Aynı oturumda tam model, ConvNeXt ve DeiT de yeniden ölçülür
-    (referans); modeller sırayla ``repeats`` tur ölçülür, tur medyanlarının medyanı raporlanır (sıra etkisini azaltır)."""
+    """CPU latency for the ablations and the control (batch 1). The full model, ConvNeXt and DeiT are re-measured in the same session
+    (reference); the models are timed in ``repeats`` rounds one after another and the median of the round medians is reported (reduces order effects)."""
     import torch
     dev = torch.device("cpu")
     models = {nm: load_model(nm, C.SEED, dev)[0] for _, nm in EXTRA_LAT}

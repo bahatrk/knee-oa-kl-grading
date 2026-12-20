@@ -1,9 +1,9 @@
-"""Tüm rapor figürleri için ortak görsel stil.
+"""Shared visual style for all report figures.
 
-- KL dereceleri sıralı olduğu için tek tonlu (mavi) açık->koyu sıralı palet kullanılır.
-- Bölmeler (train/val/test) kategorik renklerle ve ayrıca desenle (hatch) ayrılır,
-  böylece ayrım yalnızca renge dayanmaz.
-- Figürler en az 200 dpi kaydedilir.
+- KL grades are ordinal, so a single-hue (blue) light-to-dark sequential palette is used.
+- Splits (train/val/test) are told apart by categorical colours and also by hatching,
+  so the distinction does not rely on colour alone.
+- Figures are saved at 200 dpi or more.
 """
 from __future__ import annotations
 
@@ -14,12 +14,12 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-# KL0 -> KL4 : açık -> koyu (sıralı)
+# KL0 -> KL4 : light -> dark (sequential)
 KL_COLORS = ["#86b6ef", "#5598e7", "#2a78d6", "#1c5cab", "#104281"]
-# Bölmeler: kategorik sabit sıra
+# Splits: fixed categorical order
 SPLIT_COLORS = {"train": "#2a78d6", "val": "#eb6834", "test": "#1baf7a"}
 SPLIT_HATCHES = {"train": "", "val": "//", "test": ".."}
-SPLIT_LABELS_TR = {"train": "Eğitim", "val": "Doğrulama", "test": "Test"}
+SPLIT_LABELS = {"train": "Training", "val": "Validation", "test": "Test"}
 
 INK = "#0b0b0b"
 INK_2 = "#52514e"
@@ -31,8 +31,6 @@ DPI = 300
 
 
 def apply_style() -> None:
-    from . import i18n
-    i18n.install()   # KNEE_LANG=en ise şekil metinleri İngilizceye çevrilir
     plt.rcParams.update({
         "figure.dpi": 110,
         "savefig.dpi": DPI,

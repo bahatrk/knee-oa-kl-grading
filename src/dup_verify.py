@@ -1,12 +1,12 @@
-"""pHash ile işaretlenen aday yakın-kopya çiftlerini piksel düzeyinde doğrular.
+"""Verifies the candidate near-duplicate pairs flagged by pHash at pixel level.
 
-Neden gerekli? Tüm diz röntgenleri aynı şekilde ortalanmış benzer anatomiye sahip
-olduğundan, düşük frekanslı DCT'ye dayanan pHash farklı hastaları da yakın gösterebilir.
-Bir çiftin gerçek (yakın) kopya sayılması için iki ölçüt birlikte aranır:
-  SSIM >= 0.90  ve  normalize çapraz korelasyon (NCC) >= 0.95
-Ayna (yatay çevrilmiş) eşleşme de kontrol edilir.
+Why is this needed? All knee radiographs are centred the same way and show similar anatomy,
+so pHash, which relies on the low-frequency DCT, can make different patients look close.
+A pair counts as a real (near) duplicate only when both criteria hold:
+  SSIM >= 0.90  and  normalized cross-correlation (NCC) >= 0.95
+Mirrored (horizontally flipped) matches are checked as well.
 
-Kullanım:  python -m src.dup_verify
+Usage:  python -m src.dup_verify
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def main(argv=None) -> None:
     root = get_dataset_root()
     pairs = pd.read_csv(C.AUDIT_DIR / "phash_pairs.csv", dtype={"patient_i": str, "patient_j": str})
     cand = pairs[pairs.hamming <= C.PHASH_PRIMARY_THRESHOLD].copy()
-    log.info("%d aday çift doğrulanıyor (Hamming <= %d)", len(cand), C.PHASH_PRIMARY_THRESHOLD)
+    log.info("verifying %d candidate pairs (Hamming <= %d)", len(cand), C.PHASH_PRIMARY_THRESHOLD)
     s_list, n_list, sf_list, nf_list = [], [], [], []
     for r in cand.itertuples():
         a, b = _load(root, r.relpath_i), _load(root, r.relpath_j)
@@ -55,14 +55,14 @@ def main(argv=None) -> None:
 
     conf = cand[cand.confirmed_duplicate]
     conf.to_csv(C.AUDIT_DIR / "confirmed_duplicates.csv", index=False)
-    if len(conf):  # doğrulanan çiftleri görsel olarak göster
+    if len(conf):  # show the verified pairs visually
         from .audit import fig_image_grid
         items = []
         for r in conf.itertuples():
             items.append((root / r.relpath_i, f"{r.split_i}/KL{r.label_i}  SSIM={r.ssim_best:.2f}"))
             items.append((root / r.relpath_j, f"{r.split_j}/KL{r.label_j}  NCC={r.ncc_best:.2f}"))
-        fig_image_grid(items, "Piksel düzeyinde doğrulanan yakın-kopya adayları (SSIM≥0.90 ve NCC≥0.95); "
-                              "yan yana iki görüntü bir çifttir", C.FIG_DIR / "audit_confirmed_duplicates.png",
+        fig_image_grid(items, "Near-duplicate candidates verified at pixel level (SSIM≥0.90 and NCC≥0.95); "
+                              "two images side by side form a pair", C.FIG_DIR / "audit_confirmed_duplicates.png",
                        ncol=4)
     res = {
         "candidate_pairs": len(cand),
@@ -83,17 +83,17 @@ def main(argv=None) -> None:
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(6.5, 4))
     ax.scatter(cand.ssim_best, cand.ncc_best, s=12, color=S.SPLIT_COLORS["train"], alpha=0.6,
-               label=f"Aday çiftler (pHash Hamming ≤ {C.PHASH_PRIMARY_THRESHOLD}, n={len(cand)})")
+               label=f"Candidate pairs (pHash Hamming ≤ {C.PHASH_PRIMARY_THRESHOLD}, n={len(cand)})")
     ax.axvline(SSIM_THR, color=S.INK, ls="--", lw=1)
     ax.axhline(NCC_THR, color=S.INK, ls="--", lw=1)
-    ax.text(SSIM_THR + 0.005, ax.get_ylim()[0] + 0.02, "kopya bölgesi →", fontsize=8, color=S.INK)
-    ax.set_xlabel("SSIM (en iyi: normal / ayna)")
-    ax.set_ylabel("Normalize çapraz korelasyon")
-    ax.set_title("pHash adaylarının piksel düzeyinde doğrulanması", loc="left")
+    ax.text(SSIM_THR + 0.005, ax.get_ylim()[0] + 0.02, "duplicate region →", fontsize=8, color=S.INK)
+    ax.set_xlabel("SSIM (best of normal / mirrored)")
+    ax.set_ylabel("Normalized cross-correlation")
+    ax.set_title("Pixel-level verification of pHash candidates", loc="left")
     ax.legend(loc="upper left")
     fig.tight_layout()
     S.save_fig(fig, C.FIG_DIR / "audit_duplicate_verification.png")
-    log.info("Sonuç: %s", res)
+    log.info("Result: %s", res)
 
 
 if __name__ == "__main__":

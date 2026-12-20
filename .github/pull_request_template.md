@@ -1,11 +1,11 @@
-## Ne değişti
-<!-- 1-3 cümle -->
+## What changed
+<!-- 1-3 sentences -->
 
-## Neden
-<!-- Şartname maddesi veya bulgu; ilgili issue: Closes # -->
+## Why
+<!-- Brief item or finding; related issue: Closes # -->
 
-## Doğrulama
-- [ ] Kod derleniyor / notebook hücresi çalıştı
-- [ ] Rapordaki sayılar CSV'lerden yeniden üretildi (elle yazılmadı)
-- [ ] Test kümesi model/eşik/hiperparametre seçiminde kullanılmadı
-- [ ] Gizli bilgi, ham veri, ağırlık dosyası eklenmedi
+## Checks
+- [ ] Code runs / notebook cell ran
+- [ ] Numbers in the report were regenerated from the CSVs (not typed by hand)
+- [ ] The test set was not used for model/threshold/hyperparameter selection
+- [ ] No secrets, raw data or weight files were added

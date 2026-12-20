@@ -4,22 +4,22 @@ __pycache__/
 .ipynb_checkpoints/
 .venv/
 
-# --- Veri ve ürettiği çıktılar: depoya girmez (ham veri yeniden dağıtılmaz, çıktılar yeniden üretilir) ---
+# --- Data and generated outputs: not committed (raw data are not redistributed, outputs are reproducible) ---
 data/
 outputs/
 *.zip
 *.tar.gz
 
-# --- Model ağırlıkları: GitHub 100 MB sınırı; teslimde zip içinde / Release eki olarak verilir ---
+# --- Model weights: GitHub 100 MB limit; shipped in the submission zip / as a Release attachment ---
 *.pt
 *.pth
 *.npy
 *.npz
 
-# --- Rapor ikilileri (kaynak: report/ altındaki betikler) ---
+# --- Report binaries (source: the scripts under report/) ---
 *.docx
 *.pdf
 
-# --- Yerel dosyalar ---
+# --- Local files ---
 .DS_Store
 .env

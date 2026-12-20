@@ -1,7 +1,7 @@
-"""Model fabrikası: sıfırdan 2 CNN + 7 transfer learning modeli + 1 ViT (timm).
+"""Model factory: 2 CNNs from scratch + 7 transfer learning models + 1 ViT (timm).
 
-Özgün ve hibrit modeller sonraki aşamada bu dosyaya eklenecektir.
-Tüm modeller 3 kanallı 224x224 girdi alır (gri görüntü 3 kanala çoğaltılır).
+The original and hybrid models are added in later stages.
+All models take 3-channel 224x224 input (the grey image is replicated to 3 channels).
 """
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ import torch.nn as nn
 
 from . import config as C
 
-# anahtar -> açıklama. Sıra = proje belgesindeki dağılım:
-# 2 sıfırdan CNN, 7 transfer learning, 1 dikkat tabanlı (ViT)
+# key -> description. Order = the distribution in the project brief:
+# 2 CNNs from scratch, 7 transfer learning, 1 attention-based (ViT)
 ZOO: dict[str, dict] = {
-    "SimpleCNN":     dict(family="CNN (sıfırdan)", kind="scratch"),
-    "MiniResNet":    dict(family="CNN (sıfırdan, artık bağlantılı)", kind="scratch"),
+    "SimpleCNN":     dict(family="CNN (from scratch)", kind="scratch"),
+    "MiniResNet":    dict(family="CNN (from scratch, residual)", kind="scratch"),
     "ResNet50":      dict(family="CNN (transfer)", kind="timm", timm_name="resnet50.tv_in1k"),
     "DenseNet121":   dict(family="CNN (transfer)", kind="timm", timm_name="densenet121.tv_in1k"),
     "EfficientNetB0": dict(family="CNN (transfer)", kind="timm", timm_name="efficientnet_b0.ra_in1k"),
@@ -24,13 +24,13 @@ ZOO: dict[str, dict] = {
     "ConvNeXtTiny":  dict(family="CNN (transfer, modern)", kind="timm", timm_name="convnext_tiny.fb_in1k"),
     "DeiTSmall":     dict(family="Transformer (ViT, transfer)", kind="timm",
                           timm_name="deit_small_patch16_224.fb_in1k"),
-    # Özgün model (src/original.py); karşılaştırma tablosundaki 10 hazır modelden ayrıdır
-    "Original":      dict(family="Özgün (ConvNeXt-T + özgün bileşenler)", kind="original"),
+    # Original model (src/original.py); separate from the 10 standard models in the comparison table
+    "Original":      dict(family="Original (ConvNeXt-T + original components)", kind="original"),
 }
 
 
 class SimpleCNN(nn.Module):
-    """4 evrişim bloğu (Conv-BN-ReLU-MaxPool) + global ortalama havuzlama + dropout + FC."""
+    """4 convolution blocks (Conv-BN-ReLU-MaxPool) + global average pooling + dropout + FC."""
 
     def __init__(self, num_classes=C.NUM_CLASSES, widths=(32, 64, 128, 256), drop=0.3):
         super().__init__()
@@ -67,7 +67,7 @@ class _BasicBlock(nn.Module):
 
 
 class MiniResNet(nn.Module):
-    """Küçük ResNet: 3x3 stem + 4 aşama x 2 artık blok (32-64-128-256) + GAP + dropout + FC."""
+    """Small ResNet: 3x3 stem + 4 stages x 2 residual blocks (32-64-128-256) + GAP + dropout + FC."""
 
     def __init__(self, num_classes=C.NUM_CLASSES, widths=(32, 64, 128, 256), drop=0.3):
         super().__init__()
@@ -98,7 +98,7 @@ def build_model(key: str, pretrained: bool = True, drop: float = 0.3, **model_kw
 
 
 def get_norm(key: str, model: nn.Module, scratch_stats: tuple[float, float] | None = None):
-    """Transfer modellerde modelin kendi ön işlemesi; sıfırdan modellerde eğitim kümesi istatistiği."""
+    """Transfer models use the model's own preprocessing; scratch models use training-set statistics."""
     if ZOO[key]["kind"] == "scratch":
         m, s = scratch_stats
         return (m,) * 3, (s,) * 3
@@ -115,9 +115,9 @@ def head_parameters(model: nn.Module, key: str):
 
 
 def set_trainable(model: nn.Module, key: str, stage: str, unfreeze_frac: float = 0.5) -> None:
-    """stage='head': yalnızca sınıflandırıcı başı eğitilir (dondurulmuş öznitelik çıkarıcı).
-    stage='finetune': parametre listesinin son `unfreeze_frac` kısmı + baş çözülür (seçili katmanlar).
-    stage='all': hepsi (sıfırdan eğitim)."""
+    """stage='head': only the classifier head is trained (frozen feature extractor).
+    stage='finetune': the last `unfreeze_frac` of the parameter list + the head are unfrozen (selected layers).
+    stage='all': everything (training from scratch)."""
     params = list(model.parameters())
     if stage == "all":
         for p in params:
@@ -134,7 +134,7 @@ def set_trainable(model: nn.Module, key: str, stage: str, unfreeze_frac: float =
 
 
 def freeze_bn_stats(model: nn.Module) -> None:
-    """Dondurulmuş BatchNorm katmanlarını eval modunda tutar (ImageNet istatistikleri bozulmasın)."""
+    """Keeps frozen BatchNorm layers in eval mode (so ImageNet statistics are not overwritten)."""
     for m in model.modules():
         if isinstance(m, nn.modules.batchnorm._BatchNorm):
             ps = list(m.parameters(recurse=False))
